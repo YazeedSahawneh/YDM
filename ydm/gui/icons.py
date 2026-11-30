@@ -134,6 +134,10 @@ def _glyph(name: str) -> list[tuple[QPainterPath, bool]]:
                     (_p((20, 20), (14, 14)), False), (_p((14, 19), (14, 14), (19, 14)), False)],
         "expand": [(_p((10, 10), (4, 4)), False), (_p((4, 9), (4, 4), (9, 4)), False),
                    (_p((14, 14), (20, 20)), False), (_p((20, 15), (20, 20), (15, 20)), False)],
+        "chart": [(_p((4, 20), (20, 20)), False), (_rect(5.5, 12.5, 3.4, 5.5, 1), False),
+                  (_rect(10.3, 6, 3.4, 12, 1), False), (_rect(15.1, 9.5, 3.4, 8.5, 1), False)],
+        "network": [(_arc(12, 18.5, 12.5, 50, 80), False), (_arc(12, 18.5, 8.5, 50, 80), False),
+                    (_arc(12, 18.5, 4.5, 50, 80), False), (_circle(12, 18.5, 1.5), True)],
         "plugs": [(_p((4, 8), (20, 8)), False), (_p((4, 12), (20, 12)), False), (_p((4, 16), (20, 16)), False),
                   (_circle(8, 8, 1.6), True), (_circle(15, 12, 1.6), True), (_circle(11, 16, 1.6), True)],
     }

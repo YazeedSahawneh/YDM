@@ -49,6 +49,35 @@ def sanitize_filename(name: str, fallback: str = "download") -> str:
     return name
 
 
+def same_content(a: str, b: str, full_limit: int = 256 * 1024 ** 2) -> bool:
+    """Are these two files the same bytes? Files up to full_limit are compared whole (stops at the first
+    difference, well under a second); bigger ones at 24 places spread over the file, 256 KB each, so a big file
+    isn't held open (Windows can't move or delete an open file) for long."""
+    import os
+    try:
+        size = os.path.getsize(a)
+        if size != os.path.getsize(b) or size == 0:
+            return False
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            if size <= full_limit:
+                while True:
+                    x, y = fa.read(1 << 20), fb.read(1 << 20)
+                    if x != y:
+                        return False
+                    if not x:
+                        return True
+            piece = 256 * 1024
+            for i in range(24):
+                at = (size - piece) * i // 23
+                fa.seek(at)
+                fb.seek(at)
+                if fa.read(piece) != fb.read(piece):
+                    return False
+            return True
+    except OSError:
+        return False
+
+
 def unique_path(path: Path) -> Path:
     """Return path, or 'name (1).ext', 'name (2).ext'... if it already exists."""
     if not path.exists() and not Path(str(path) + ".ydm").exists():

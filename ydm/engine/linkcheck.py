@@ -38,3 +38,23 @@ def check(url: str, headers: dict | None = None, mime: str = "") -> dict:
     if ctype in HTML and not (mime or "").lower().startswith(HTML):
         return {"ok": False, "reason": "the server sent a web page instead of the file (a login or check page)"}
     return {"ok": True, "status": code, "type": ctype}
+
+
+def peek(url: str, headers: dict | None = None) -> tuple[str, int] | None:
+    """The file's name and size, from one byte of it (for a download that waits for Start)."""
+    from ..utils import filename_from_headers
+    hdrs = {k: v for k, v in (headers or {}).items() if v}
+    hdrs["Range"] = "bytes=0-0"
+    try:
+        with net.client(timeout=httpx.Timeout(10.0, connect=6.0)) as c, c.stream("GET", url, headers=hdrs) as r:
+            if r.status_code >= 400:
+                return None
+            size = -1
+            cr = r.headers.get("content-range", "")
+            if r.status_code == 206 and "/" in cr and cr.rsplit("/", 1)[-1].isdigit():
+                size = int(cr.rsplit("/", 1)[-1])
+            elif r.status_code == 200 and (r.headers.get("content-length") or "").isdigit():
+                size = int(r.headers["content-length"])
+            return filename_from_headers(str(r.url), r.headers), size
+    except httpx.HTTPError:
+        return None

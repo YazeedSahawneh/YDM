@@ -74,14 +74,20 @@ class DownloadItem:
     auth_pass: str = ""                # protected with vault.protect (DPAPI on Windows)
     mirrors: list = field(default_factory=list)  # other addresses of the same file (pieces come from all)
     open_when_done: bool = False       # open the file as soon as it's finished (ticked in its window)
+    on_exists: str = ""                # a file with its name is already there: "" = keep both, "replace"
+    name_taken: str = ""               # the name it would have had, if a file by that name wasn't there
+    duplicate_of: str = ""             # finished, and the same bytes as this file (waiting for the user's choice)
+    active_seconds: float = 0.0        # time spent actually downloading (for its average speed)
+    peak_speed: float = 0.0            # its fastest moment (bytes/s, smoothed)
     # runtime only
     speed: float = 0.0
     eta: float = -1.0
     retries: int = 0
     sources: list = field(default_factory=list)  # [{host, state, note, open, limit, speed}] while it runs
     missing: bool = False              # finished, but the file isn't in its folder any more (deleted/moved)
+    note: str = ""                     # a passing remark: "Waiting for the network", "Network changed: …"
 
-    RUNTIME = ("speed", "eta", "retries", "sources", "missing")
+    RUNTIME = ("speed", "eta", "retries", "sources", "missing", "note")
 
     @property
     def path(self) -> str:
@@ -102,6 +108,8 @@ class DownloadItem:
         """What the Status column says."""
         if self.status == Status.COMPLETED and self.missing:
             return MISSING
+        if self.note and self.status in (Status.QUEUED, Status.PAUSED, Status.CONNECTING):
+            return self.note
         return self.error if self.status == Status.ERROR and self.error else self.status
 
     @property

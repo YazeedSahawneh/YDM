@@ -70,6 +70,8 @@ class MainWindow(frame.Frameless, QMainWindow):
 
         self.browser_request.connect(self.handle_browser_request)
         self._from_browser: dict[tuple[str, str], tuple[float, str | None]] = {}   # (kind, url) -> (when, item id)
+        self._dashboard = None
+        self._net_banner = False
         self.item_event.connect(self._on_item_event)
         self.bg_progress.connect(self._on_bg_progress)
         self.bg_done.connect(self._on_bg_done)
@@ -115,6 +117,9 @@ class MainWindow(frame.Frameless, QMainWindow):
         self.a_queue_stop = self._act("Stop queue", self.stop_queue, "queue_stop")
         self.a_scheduler = self._act("Scheduler", lambda: self.open_settings(2), "scheduler")
         self.a_options = self._act("Options", lambda: self.open_settings(0), "settings", "Ctrl+,")
+        self.a_dashboard = self._act("Dashboard", self.open_dashboard, "chart", "Ctrl+Shift+D",
+                                     "Download analytics: speeds, history by file type, bandwidth, network "
+                                     "(Ctrl+Shift+D)")
         self.a_paste = self._act("Paste links", self.paste_links, None, "Ctrl+V")
         self.a_details = QAction("Details pane", self, checkable=True, checked=self.settings.details_visible)
         self.a_details.setShortcut(QKeySequence("F9"))
@@ -159,6 +164,8 @@ class MainWindow(frame.Frameless, QMainWindow):
             done.addAction(a)
 
         view = mb.addMenu("&View")
+        view.addAction(self.a_dashboard)
+        view.addSeparator()
         view.addAction(self.a_compact)
         view.addAction(self.a_details)
         self.a_toolbar_text = QAction("Toolbar labels", self, checkable=True, checked=True)
@@ -189,7 +196,7 @@ class MainWindow(frame.Frameless, QMainWindow):
         self.addToolBar(tb)
         for group in ((self.a_add, self.a_video), (self.a_resume, self.a_stop, self.a_stop_all),
                       (self.a_delete, self.a_delete_done), (self.a_queue_start, self.a_queue_stop, self.a_scheduler),
-                      (self.a_options,)):
+                      (self.a_dashboard, self.a_options)):
             for a in group:
                 tb.addAction(a)
             tb.addSeparator()
@@ -614,18 +621,72 @@ class MainWindow(frame.Frameless, QMainWindow):
             return
         quick = (kind == "file" and not self.settings.show_add_dialog) or \
             bool(payload.get("quick"))          # quality already picked on the page / "Save photo"
+        replace = None
+        if quick and kind == "file":
+            clash = self._quick_clash(payload)
+            action = self.settings.existing_action
+            if clash and action == "ask":
+                quick = False                     # its window asks: Keep both / Replace / Skip
+            elif clash and action == "skip":
+                self._skipped(clash["path"], clash["name"])
+                return
+            elif clash and action == "replace":
+                replace = clash
         if not quick:
             self.add_url(payload.get("url", ""), payload, kind)
             return
-        item = self.manager.add(payload["url"], kind=kind, filename=payload.get("filename") or "",
+        filename, save_dir = payload.get("filename") or "", ""
+        if replace and replace.get("old") is not None and replace["path"]:
+            filename, save_dir = replace["old"].filename, replace["old"].save_dir
+            self.manager.remove(replace["old"].id)          # one entry for that file (the file is replaced)
+        item = self.manager.add(payload["url"], kind=kind, filename=filename, save_dir=save_dir,
                                 headers=headers, video_format=payload.get("video_format") or "",
-                                convert=payload.get("convert") or "", title=payload.get("title") or "")
+                                convert=payload.get("convert") or "", title=payload.get("title") or "",
+                                start=replace is None)
+        if replace:
+            self.manager.set_on_exists(item.id, "replace")
+            self.manager.start(item.id)
         self._note_from_browser(payload["url"], kind, item.id)
         if self.settings.progress_window:
             self.open_download_window(item_id=item.id)
         elif self.tray.isVisible():
             self.tray.showMessage(APP_NAME, f"Downloading {item.title or item.filename or 'file'}",
                                   QSystemTrayIcon.Information, 2500)
+
+    def _quick_clash(self, payload: dict) -> dict | None:
+        """A file the browser sent without a window: is it already there (same name, or the same link)?"""
+        url, name = payload.get("url", ""), payload.get("filename") or ""
+        if name:
+            from ..config import category_for
+            folder = self.settings.remember_dir or (os.path.join(self.settings.download_dir, category_for(name))
+                                                    if self.settings.use_category_folders else
+                                                    self.settings.download_dir)
+            path = os.path.join(folder, name)
+            if os.path.isfile(path):
+                return {"kind": "name", "name": name, "path": path}
+        old = self.manager.same_url(url)
+        if old is not None and old.status == Status.COMPLETED and old.path and os.path.isfile(old.path):
+            return {"kind": "link", "name": old.filename, "path": old.path, "old": old}
+        return None
+
+    def _skipped(self, path: str, name: str):
+        self.banner.show_message(f"Skipped {name}: you already have it.", "copy",
+                                 [("Show it", lambda: (reveal_in_folder(path), self.banner.hide()), True),
+                                  ("Dismiss", self.banner.hide, False)])
+        if not self.isVisible() and self.tray.isVisible():
+            self.tray.showMessage(APP_NAME, f"Skipped {name}: you already have it", QSystemTrayIcon.Information, 3000)
+
+    def open_dashboard(self):
+        from .dashboard import Dashboard
+        if self._dashboard is None:
+            self._dashboard = Dashboard(self)
+            self._dashboard.destroyed.connect(lambda *_: setattr(self, "_dashboard", None))
+            self._dashboard.setAttribute(Qt.WA_DeleteOnClose)
+        self._dashboard.show()
+        self._dashboard.raise_()
+        self._dashboard.activateWindow()
+        self._dashboard.refresh(force=True)
+        return self._dashboard
 
     def _just_had(self, url: str, kind: str) -> bool:
         """The same link from the browser twice within a few seconds is one download (a site that opens the file
@@ -811,6 +872,8 @@ class MainWindow(frame.Frameless, QMainWindow):
         theme.apply_window_chrome(self)
         for w in list(self._windows):
             w.apply_theme()
+        if self._dashboard is not None:
+            self._dashboard.apply_theme()
         self.table.viewport().update()
         self.speed_meter.update()
         self.details.show_item(self.details.item)
@@ -906,14 +969,60 @@ class MainWindow(frame.Frameless, QMainWindow):
         if event == "all_done":
             self._all_done()
             return
+        if event == "network":
+            self._network_changed()
+            return
         item = self.manager.get(item_id)
         if not item:
+            return
+        if event == "duplicate":
+            self._duplicate(item)
             return
         if event == "completed":
             self._finished(item)                 # YDM's own window, never a second Windows notification
         elif event == "error" and self.settings.notify_on_complete and self.tray.isVisible():
             self.tray.showMessage("Download failed", f"{item.filename or item.url}\n{item.error}",
                                   QSystemTrayIcon.Warning, 5000)
+
+    def _network_changed(self):
+        """The network dropped, came back or changed: say so above the list (the downloads handle themselves)."""
+        events = self.manager.stats.recent_events(1)
+        last = events[0] if events else {}
+        if self.manager.offline:
+            self._net_banner = True
+            self.banner.show_message("No network: downloads wait and carry on by themselves when it's back.",
+                                     "network", [("Dashboard", self.open_dashboard, False)])
+        elif last.get("kind") == "changed":
+            self._net_banner = True
+            self.banner.show_message(f"Network changed ({last.get('detail', '')}): downloads reconnected.",
+                                     "network", [("Dismiss", self.banner.hide, False)])
+            QTimer.singleShot(8000, lambda: self._net_banner and self.banner.hide())
+        elif self._net_banner:
+            self._net_banner = False
+            self.banner.hide()
+        if self.tray.isVisible() and not self.isVisible() and self.manager.offline:
+            self.tray.showMessage(APP_NAME, "No network: downloads wait until it's back",
+                                  QSystemTrayIcon.Information, 3000)
+
+    def _duplicate(self, item):
+        """A finished download is the same file as one already there. Its window asks, if it's open; otherwise
+        the banner does (or says what the setting did)."""
+        if self.window_for(item.id) is not None:
+            return
+        name = item.filename or "This download"
+        if item.duplicate_of:
+            other = item.duplicate_of
+
+            def pick(choice):
+                self.manager.resolve_duplicate(item.id, choice)
+                self.banner.hide()
+            self.banner.show_message(f"{name} is the same file as {os.path.basename(other)} "
+                                     f"(in {os.path.dirname(other)}).", "copy",
+                                     [("Keep both", lambda: pick("keep"), False),
+                                      ("Delete this copy", lambda: pick("skip"), False),
+                                      ("Delete the old one", lambda: pick("replace"), False)])
+        elif item.note:
+            self.banner.show_message(f"{item.note}.", "copy", [("Dismiss", self.banner.hide, False)])
 
     def _finished(self, item):
         """A download is done: its open window shows it (or opens the file); a hidden one comes back."""

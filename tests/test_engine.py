@@ -621,6 +621,92 @@ assert got == want, (len(got), len(want))                 # every piece, in orde
 hls.shutdown()
 print(f"OK a streamed video (HLS, {len(SEGS)} pieces) downloads whole: {len(got):,} bytes, pieces in order")
 
+# 8. 1.10: the file is already there; the same file under another name; waiting for Start; analytics; network
+from ydm.engine.netwatch import NetState, NetWatch
+from ydm.engine.stats import Stats
+s3 = Settings(download_dir=str(tmp / "dl3"), connections=4, auto_connections=False, watch_network=False)
+m3 = DownloadManager(s3, store_path=tmp / "store3.json")
+DONE_EVENTS: set = set()
+m3.add_listener(lambda ev, item: DONE_EVENTS.add(item.id) if item and ev in ("completed", "error") else None)
+def settled(item, t=60):                     # finished, and the after-work (duplicate check) done too
+    end = time.time() + t
+    while item.id not in DONE_EVENTS and time.time() < end: time.sleep(0.05)
+    assert item.id in DONE_EVENTS, (item.status, item.error)
+a1 = m3.add(base + "/file"); settled(a1); check(a1)
+assert a1.filename == "test file.zip" and not a1.name_taken and not a1.duplicate_of
+a2 = m3.add(base + "/file"); settled(a2); check(a2)
+assert a2.filename == "test file (1).zip" and a2.name_taken == "test file.zip", (a2.filename, a2.name_taken)
+assert a2.duplicate_of == a1.path, a2.duplicate_of                       # same bytes: asks (default)
+m3.resolve_duplicate(a2.id, "skip")                                        # skip: the new copy goes
+assert not os.path.exists(str(tmp / "dl3" / "test file (1).zip")) and a2.path == a1.path   # stands for yours
+assert m3.get(a1.id) is None and m3.get(a2.id) is a2 and "already had" in a2.note            # one entry left
+a1 = a2
+Path(a1.path).write_bytes(b"an older, different file" * 100)
+a3 = m3.add(base + "/file", start=False); m3.set_on_exists(a3.id, "replace"); m3.start(a3.id); settled(a3)
+check(a3); assert a3.path == a1.path and len(os.listdir(tmp / "dl3")) == 1, os.listdir(tmp / "dl3")   # replaced
+a4 = m3.add(base + "/file", filename="other name.zip"); settled(a4); check(a4)
+assert a4.duplicate_of == a1.path                                          # different name, same bytes
+m3.resolve_duplicate(a4.id, "replace")                                     # replace: the old one goes
+assert os.path.exists(a4.path) and not os.path.exists(a1.path) and not m3.get(a1.id) and not m3.get(a3.id)
+s3.existing_action = "skip"
+a5 = m3.add(base + "/file", filename="third.zip"); settled(a5)
+assert not os.path.exists(str(tmp / "dl3" / "third.zip")) and a5.path == a4.path and m3.get(a4.id) is None
+assert len(os.listdir(tmp / "dl3")) == 1                                   # skipped by itself: one file
+print("OK already there: keep both, replace, skip; the same file under another name found")
+
+s3.existing_action = "keep"
+p = m3.add(base + "/file", pending=True, start=False)
+assert p.status == Status.PAUSED
+m3.resume_all(); time.sleep(1.5)
+assert p.status == Status.PAUSED and p.downloaded == 0 and p.id not in m3._running     # waits for Start
+m3.peek(p.id)
+end = time.time() + 10
+while (p.total != len(DATA) or p.filename != "test file.zip") and time.time() < end: time.sleep(0.05)
+assert p.total == len(DATA) and p.filename == "test file.zip" and not list((tmp / "dl3").glob("*.ydm"))
+m3.confirm(p.id, filename="chosen.zip", save_dir=str(tmp / "picked"))
+settled(p); check(p)
+assert p.path == str(tmp / "picked" / "chosen.zip") and not p.dest_name, p.path
+print("OK waits for Start: name and size read without downloading, then saved where chosen")
+
+st = m3.stats
+rec = next(r for r in st.recent() if r["id"] == p.id)
+assert rec["size"] == len(DATA) and rec["seconds"] > 0 and rec["avg"] > 0 and rec["peak"] > 0, rec
+assert st.total() >= 4 * len(DATA) and sum(b for _t, b in st.series("hour")) >= 4 * len(DATA)
+assert sum(b for _t, b in st.series("month")) == st.total() and len(st.series("day")) == 24
+kinds = {k["category"]: k for k in st.by_type()}
+assert kinds["Compressed"]["count"] >= 4, kinds
+assert st.speeds()["average"] > 0 and st.speeds()["peak"] >= rec["peak"] * 0.5
+st.save(force=True); again = Stats(st.path)
+assert again.total() == st.total() and len(again.records) == len(st.records)
+print(f"OK analytics: {st.total() // 2**20} MB recorded, average {st.speeds()['average'] / 2**20:.0f} MB/s, "
+      f"peak {st.speeds()['peak'] / 2**20:.0f} MB/s, by type {[(k['category'], k['count']) for k in st.by_type()]}")
+
+net_now = [NetState(True, "10.0.0.5", "Home")]
+m3.net = NetWatch(m3._net_changed, reader=lambda: net_now[0], confirm=1); m3.net.state = net_now[0]
+n1 = m3.add(base + "/crawl/net.bin")
+while n1.downloaded < 2 * 2**20: time.sleep(0.05)
+net_now[0] = NetState(False); m3.net.poll()
+end = time.time() + 15
+while n1.status != Status.QUEUED and time.time() < end: time.sleep(0.05)
+assert m3.offline and n1.status == Status.QUEUED and n1.label == "Waiting for the network", (n1.status, n1.label)
+held = n1.downloaded; time.sleep(1.5)
+assert n1.status == Status.QUEUED and n1.downloaded == held                # the queue waits for the network
+net_now[0] = NetState(True, "10.0.0.5", "Home"); m3.net.poll()
+end = time.time() + 15
+while n1.downloaded <= held and time.time() < end: time.sleep(0.05)
+assert not m3.offline and n1.downloaded > held and n1.note == "", n1.note  # back: it carries on
+before = n1.downloaded
+net_now[0] = NetState(True, "192.168.1.20", "Office"); m3.net.poll()       # another network
+end = time.time() + 15
+while n1.status not in (Status.QUEUED, Status.PAUSED) and time.time() < end: time.sleep(0.02)
+assert n1.note == "Network changed: reconnecting", n1.note
+settled(n1, 120); check(n1)
+assert n1.note == "" and [e["kind"] for e in st.recent_events()][:3] == ["changed", "online", "offline"]
+assert "Home · 10.0.0.5 → Office · 192.168.1.20" in st.recent_events()[0]["detail"]
+print(f"OK network: dropped at {held // 2**20} MB -> waited -> went on; changed network -> reconnected at "
+      f"{before // 2**20} MB; file intact")
+m3.shutdown()
+
 # 7. bad url
 e = m2.add(base.replace(str(srv.server_port), "1") + "/x")
 wait(e, {Status.ERROR}, 60); print("error item:", e.error)

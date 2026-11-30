@@ -15,11 +15,14 @@ from typing import Callable
 
 from .. import vault
 from ..config import Settings, app_data_dir, category_for
+from ..utils import same_content
 from . import auth, net
 from .ftp_downloader import FtpDownloader
 from .http_downloader import HttpDownloader
 from .item import DownloadItem, Status
 from .limiter import RateLimiter
+from .netwatch import NetState, NetWatch
+from .stats import Stats
 from .video_downloader import VideoDownloader
 
 SCHEMES = ("http://", "https://", "ftp://", "ftps://")
@@ -45,13 +48,21 @@ class DownloadManager:
         self._lock = threading.RLock()
         self._listeners: list[Callable[[str, DownloadItem], None]] = []
         self._speed_state: dict[str, tuple[int, float]] = {}
+        self._speed_lock = threading.Lock()      # the ticker and a finishing download both settle bytes
         self._dirty = False
         self._closing = False
         self.queue_running = not settings.scheduler_enabled
         self._sched_was_inside: bool | None = None
         self.renew_wait: str | None = None     # item waiting for a fresh link from the browser
+        self.stats = Stats(self.store_path.parent / "stats.json")
+        self.offline = False                   # the network is down: the queue waits
+        self._net_held: set[str] = set()        # stopped because the network dropped or changed: they go on
+        self.net = NetWatch(self._net_changed)
         self._apply_proxy()
         self._load()
+        self.stats.backfill(self._items.values())
+        if settings.watch_network:
+            self.net.start()
         self._ticker = threading.Thread(target=self._tick_loop, daemon=True)
         self._ticker.start()
         # its own thread: a file on a network drive that's gone can take seconds to answer
@@ -71,6 +82,16 @@ class DownloadManager:
     def total_speed(self) -> float:
         return sum(i.speed for i in self.items() if i.status in Status.ACTIVE)
 
+    @property
+    def network(self) -> NetState:
+        return self.net.state
+
+    def same_url(self, url: str, exclude: str = "") -> DownloadItem | None:
+        """The newest other download of this address (finished or not), if there is one."""
+        key = url.strip().split("#", 1)[0]
+        found = [i for i in self.items() if i.id != exclude and not i.pending and i.url.split("#", 1)[0] == key]
+        return max(found, key=lambda i: i.added, default=None)
+
     def add_listener(self, fn: Callable[[str, DownloadItem], None]) -> None:
         self._listeners.append(fn)
 
@@ -79,7 +100,7 @@ class DownloadManager:
             headers: dict | None = None, start: bool = True, video_format: str = "",
             connections: int | None = None, title: str = "", pending: bool = False,
             convert: str = "") -> DownloadItem:
-        """pending=True starts it right away but keeps it out of the list until confirm()."""
+        """pending=True keeps it out of the list until confirm(); with start=True it downloads meanwhile."""
         item = DownloadItem(url=url.strip(), kind=kind, filename=filename, save_dir=save_dir,
                             headers=headers or {}, video_format=video_format, title=title,
                             connections=connections or self.settings.connections,
@@ -94,7 +115,27 @@ class DownloadManager:
             self._dirty = True
         if start:
             self.start(item.id)
+        elif pending:
+            item.status = Status.PAUSED       # waits for Start (the queue leaves pending items alone too)
         return item
+
+    def peek(self, item_id: str) -> None:
+        """For a download that waits for Start: its name and size, from the server, without downloading it."""
+        item = self._items.get(item_id)
+        if not item or item.kind != "file" or not item.url.lower().startswith(("http://", "https://")):
+            return
+
+        def run():
+            from . import linkcheck
+            found = linkcheck.peek(item.url, item.headers)
+            if found and item.id in self._items and item.id not in self._running and not item.segments:
+                name, size = found
+                if name and not item.filename:
+                    item.filename = name
+                    item.category = category_for(name)
+                if size > 0:
+                    item.total = size
+        threading.Thread(target=run, daemon=True).start()
 
     def add_gallery(self, post, save_dir: str = "", start: bool = True) -> list[DownloadItem]:
         """Every photo/video of a post (engine.gallery.Post) as its own download, in the queue.
@@ -139,10 +180,19 @@ class DownloadManager:
         if not item:
             return
         item.pending = False
-        if filename and filename != item.filename:
-            item.dest_name = filename
-        if save_dir and save_dir != item.save_dir:
-            item.dest_dir = save_dir
+        fresh = item_id not in self._running and not item.segments and not item.downloaded \
+            and item.status != Status.COMPLETED                # nothing fetched yet: no file to move later
+        if fresh:
+            if filename:
+                item.filename = filename
+                item.category = "Video" if item.kind == "video" else category_for(filename)
+            if save_dir:
+                item.save_dir = save_dir
+        else:
+            if filename and filename != item.filename:
+                item.dest_name = filename
+            if save_dir and save_dir != item.save_dir:
+                item.dest_dir = save_dir
         self._dirty = True
         if item.status == Status.COMPLETED and (item.dest_name or item.dest_dir):
             self._move_finished(item)          # it finished while the window was still open
@@ -185,8 +235,14 @@ class DownloadManager:
         from ..utils import unique_path
         target = Path(item.dest_dir or item.save_dir) / (item.dest_name or item.filename)
         target.parent.mkdir(parents=True, exist_ok=True)
-        if target.exists():
-            target = unique_path(target)
+        if target.exists() and os.path.normcase(str(target)) != os.path.normcase(item.path):
+            if item.on_exists == "replace" and target.is_file():
+                try:
+                    os.remove(target)
+                except OSError:
+                    target = unique_path(target)
+            else:
+                target = unique_path(target)
         try:
             shutil.move(item.path, target)
             item.save_dir, item.filename = str(target.parent), target.name
@@ -247,6 +303,93 @@ class DownloadManager:
         self._dirty = True
         if item.status == Status.ERROR:
             self.start(item_id)
+
+    def set_on_exists(self, item_id: str, mode: str) -> None:
+        """A file with this download's name is there: "" keeps both (a new name), "replace" overwrites it."""
+        item = self._items.get(item_id)
+        if not item:
+            return
+        item.on_exists = mode
+        if mode == "replace" and item.name_taken and not item.dest_name:
+            item.dest_name = item.name_taken      # back to the name it should have had
+        self._dirty = True
+
+    def resolve_duplicate(self, item_id: str, choice: str) -> None:
+        """A finished download is the same file as one already there. keep: both stay; skip: this new copy
+        goes and its entry stands for the file you had (an older entry for that file leaves the list);
+        replace: the old file goes (and its entry)."""
+        item = self._items.get(item_id)
+        if not item or not item.duplicate_of:
+            return
+        other, item.duplicate_of = item.duplicate_of, ""
+        self._dirty = True
+        same = lambda o: o.id != item.id and o.path and os.path.normcase(o.path) == os.path.normcase(other)
+        if choice == "skip":
+            try:
+                os.remove(item.path)
+            except OSError:
+                pass
+            item.save_dir, item.filename = os.path.split(other)
+            item.note = f"You already had this file: {item.filename}"
+        elif choice == "replace":
+            try:
+                os.remove(other)
+            except OSError:
+                pass
+            item.note = f"Same file as {os.path.basename(other)}: the old copy was deleted"
+        else:
+            return
+        with self._lock:
+            for o in list(self._items.values()):
+                if same(o):
+                    self._items.pop(o.id, None)
+
+    def _check_duplicate(self, item: DownloadItem) -> None:
+        """The same bytes under another name: a finished download from the list, or a file in the same folder."""
+        action = self.settings.existing_action
+        if action == "keep" or not item.path or not os.path.isfile(item.path):
+            return
+        other = self._same_content(item)
+        if not other:
+            return
+        item.duplicate_of = other
+        self._dirty = True
+        if action in ("skip", "replace"):
+            self.resolve_duplicate(item.id, action)
+        self._emit("duplicate", item)
+
+    def _same_content(self, item: DownloadItem) -> str:
+        try:
+            size = os.path.getsize(item.path)
+        except OSError:
+            return ""
+        if size < 1024:
+            return ""                             # tiny files are alike by chance; not worth asking about
+        me = os.path.normcase(os.path.abspath(item.path))
+        seen, cands = {me}, []
+
+        def add(p: str):
+            key = os.path.normcase(os.path.abspath(p))
+            if key not in seen:
+                seen.add(key)
+                cands.append(p)
+        for o in self.items():
+            if o.id != item.id and o.status == Status.COMPLETED and o.path:
+                try:
+                    if os.path.getsize(o.path) == size:
+                        add(o.path)
+                except OSError:
+                    pass
+        try:
+            with os.scandir(item.save_dir) as it:
+                for n, e in enumerate(it):
+                    if n > 5000:
+                        break
+                    if e.is_file() and not e.name.endswith((".ydm", ".part")) and e.stat().st_size == size:
+                        add(e.path)
+        except OSError:
+            pass
+        return next((c for c in cands if same_content(item.path, c)), "")
 
     def queue(self, item_id: str) -> None:
         item = self._items.get(item_id)
@@ -361,7 +504,7 @@ class DownloadManager:
 
     def resume_all(self) -> None:
         for item in self.items():
-            if item.status in (Status.PAUSED, Status.ERROR):
+            if item.status in (Status.PAUSED, Status.ERROR) and not item.pending:
                 self.queue(item.id)
         self.queue_running = True
 
@@ -370,6 +513,81 @@ class DownloadManager:
         self.limiter.set_rate(settings.speed_limit_kbps * 1024)
         self._sched_was_inside = None
         self._apply_proxy()
+        if settings.watch_network and not self.net.running:
+            self.net.start()
+        elif not settings.watch_network and self.net.running:
+            self.net.stop()
+            self._back_online()
+
+    # ------------------------------------------------------------- network
+    def _net_changed(self, kind: str, old: NetState, new: NetState) -> None:
+        """The network dropped, came back, or is another one now. Dropped: stop what's running and wait.
+        Back: carry on. Another network: the old connections are dead, so reconnect right away instead of
+        waiting for them to time out (downloads continue where they were)."""
+        if kind == "offline":
+            self.stats.event("offline", "The network is gone", old.name, old.address)
+            self.offline = True
+            self._hold_running("Waiting for the network")
+            for item in self.items():
+                if item.status == Status.QUEUED and not item.pending:
+                    item.note = "Waiting for the network"
+        elif kind == "online":
+            self.stats.event("online", "Back online", new.name, new.address)
+            self._back_online()
+        else:
+            what = f"{old.label} → {new.label}"
+            self.stats.event("changed", what, new.name, new.address)
+            self._hold_running("Network changed: reconnecting")
+            self._back_online(keep_note=True)
+        self._emit("network", None)
+
+    def _hold_running(self, note: str) -> None:
+        for item_id in list(self._running):
+            item = self._items.get(item_id)
+            if not item:
+                continue
+            item.note = note
+            self._net_held.add(item_id)
+            self.pause(item_id)
+        for item_id in list(self._net_held):
+            threading.Thread(target=self._requeue_held, args=(item_id,), daemon=True).start()
+
+    def _requeue_held(self, item_id: str) -> None:
+        """Once a held download has stopped: back in the queue (it waits while offline), or, if its window is
+        still open (pending), started again as soon as the network is there."""
+        self._wait_stopped(item_id)
+        item = self._items.get(item_id)
+        if not item or item_id not in self._net_held:
+            return
+        if item.status in (Status.PAUSED, Status.ERROR):
+            item.error = ""
+            if not item.pending:
+                item.status = Status.QUEUED
+                self._net_held.discard(item_id)
+            elif not self.offline:
+                self._net_held.discard(item_id)
+                self.start(item_id)
+        else:
+            self._net_held.discard(item_id)       # it finished meanwhile
+
+    def _back_online(self, keep_note: bool = False) -> None:
+        self.offline = False
+        for item_id in list(self._net_held):
+            item = self._items.get(item_id)
+            if item is None:
+                self._net_held.discard(item_id)
+            elif item_id not in self._running and item.pending and item.status == Status.PAUSED:
+                self._net_held.discard(item_id)
+                self.start(item_id)               # its window is open; the queue leaves pending ones alone
+            elif item_id not in self._running and item.status == Status.QUEUED:
+                self._net_held.discard(item_id)   # the queue takes it from here
+        if not keep_note:
+            for item in self.items():
+                if item.note == "Waiting for the network":
+                    item.note = ""
+
+    def _transient(self, item: DownloadItem) -> bool:
+        return any(t in item.error for t in self._TRANSIENT)
 
     def _apply_proxy(self) -> None:
         s = self.settings
@@ -387,6 +605,7 @@ class DownloadManager:
         """Stop everything and save. resume_later=True (app update) queues the
         downloads that were running so they continue after the restart."""
         self._closing = True
+        self.net.stop()
         running = list(self._running)
         for item_id, (dl, _t) in list(self._running.items()):
             dl.stop()
@@ -398,6 +617,7 @@ class DownloadManager:
                 if item and item.status in (Status.PAUSED, *Status.ACTIVE):
                     item.status = Status.QUEUED
         self.save()
+        self.stats.save(force=True)
 
     # ------------------------------------------------------------ internals
     def _wait_stopped(self, item_id: str, timeout: float = 10) -> None:
@@ -409,17 +629,29 @@ class DownloadManager:
         try:
             dl.run()
         finally:
+            self._settle(item)
             with self._lock:
                 self._running.pop(item.id, None)
                 self._dirty = True
         if item.status == Status.COMPLETED:
             item.seen = False
             item.retries = 0
+            item.note = ""
             if item.dest_name or item.dest_dir:       # "Save as" while a video was still downloading
                 self._move_finished(item)
+            self.stats.record(item)
+            try:
+                self._check_duplicate(item)
+            except Exception:  # noqa: BLE001 - a failed check must not lose the download
+                pass
             if item.pending:
                 self.save()
                 return                        # finished before the user confirmed; the window reports it
+        elif item.status == Status.ERROR and self.offline and self._transient(item):
+            item.status, item.error = Status.QUEUED, ""   # the network dropped under it: go on when it's back
+            item.note = "Waiting for the network"
+            self.save()
+            return
         elif item.status == Status.ERROR and not self._closing and self._worth_retrying(item):
             item.retries += 1                 # network hiccup: try again in 10 s, 20 s, 30 s
             timer = threading.Timer(10 * item.retries, self._retry, args=(item.id,))
@@ -468,7 +700,7 @@ class DownloadManager:
             time.sleep(4)
 
     def _tick_loop(self) -> None:
-        last_save = time.monotonic()
+        last_save = last_stats = time.monotonic()
         was_busy = False
         while not self._closing:
             time.sleep(0.5)
@@ -483,34 +715,69 @@ class DownloadManager:
             if self._running and now - last_save > 3 or self._dirty:
                 self.save()
                 last_save = now
+            if now - last_stats > 15:
+                self.stats.save()
+                last_stats = now
+
+    def _settle(self, item: DownloadItem) -> None:
+        """A download stopped (finished, paused, failed): count what came in since the last tick."""
+        now = time.monotonic()
+        with self._speed_lock:
+            prev = self._speed_state.pop(item.id, None)
+        if prev is None:
+            return
+        got, dt = item.downloaded - prev[0], now - prev[1]
+        if got > 0:
+            self.stats.add_bytes(got)
+            item.active_seconds += max(0.0, dt)
+            if dt >= 0.05:                         # a download quicker than a tick still has a top speed
+                item.peak_speed = max(item.peak_speed, got / dt)
 
     def _update_speeds(self) -> None:
         now = time.monotonic()
+        came = 0
         for item_id in list(self._running):
             item = self._items.get(item_id)
             if not item:
                 continue
-            prev_bytes, prev_t = self._speed_state.get(item_id, (item.downloaded, now))
-            dt = now - prev_t
-            if dt <= 0:
-                continue
-            inst = max(0.0, (item.downloaded - prev_bytes) / dt)
+            with self._speed_lock:
+                if item_id not in self._speed_state:
+                    continue                      # it just stopped: _settle counted it
+                prev_bytes, prev_t = self._speed_state[item_id]
+                dt = now - prev_t
+                if dt <= 0:
+                    continue
+                got = item.downloaded - prev_bytes
+                self._speed_state[item_id] = (item.downloaded, now)
+            inst = max(0.0, got / dt)
             item.speed = inst if item.speed == 0 else item.speed * 0.7 + inst * 0.3
-            self._speed_state[item_id] = (item.downloaded, now)
+            if got > 0:
+                came += got
+            if item.status == Status.DOWNLOADING:
+                item.active_seconds += dt
+                if item.speed > item.peak_speed:
+                    item.peak_speed = item.speed
+                if item.note and got > 0 and item.note != "Waiting for the network":
+                    item.note = ""                # reconnected and moving again
+            elif item.note == "Waiting for the network" and got > 0:
+                item.note = ""
             if item.total > 0 and item.speed > 1:
                 item.eta = (item.total - item.downloaded) / item.speed
             else:
                 item.eta = -1
+        self.stats.add_bytes(came)
+        if came:
+            self.stats.note_speed(sum(self._items[i].speed for i in list(self._running) if i in self._items))
 
     def _fill_slots(self) -> None:
-        if not self.queue_running:
+        if not self.queue_running or self.offline:
             return
         with self._lock:
             free = self.settings.max_active - len(self._running)
             if free <= 0:
                 return
             queued = sorted((i for i in self._items.values()
-                             if i.status == Status.QUEUED and i.id not in self._running),
+                             if i.status == Status.QUEUED and i.id not in self._running and not i.pending),
                             key=lambda i: i.added)
         for item in queued[:free]:
             self.start(item.id)
@@ -525,7 +792,7 @@ class DownloadManager:
         self._sched_was_inside = inside
         if inside:
             for item in self.items():           # wake paused/unfinished items
-                if item.status in (Status.PAUSED, Status.ERROR):
+                if item.status in (Status.PAUSED, Status.ERROR) and not item.pending:
                     item.status = Status.QUEUED
             self.queue_running = True
         else:

@@ -2,18 +2,23 @@
 
 The download starts the moment a link arrives (pending, hidden from the list),
 so while you pick a name and folder the bytes are already coming in; pressing
-Start just confirms it. The same window then shows progress and a finish
-screen. The full app never has to open.
+Start just confirms it (Options → General can make it wait for Start instead).
+The same window then shows progress and a finish screen. The full app never
+has to open. When the file is already there (same name in the folder, the same
+link before, or the same bytes under another name) the window says so and
+offers Keep both / Replace / Skip.
 """
 from __future__ import annotations
 
 import os
+import time
+from datetime import datetime
 
 from PySide6.QtCore import QThreadPool, QTimer, Qt, Signal
 from PySide6.QtGui import QFontMetrics
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout, QLabel,
-                               QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QSizePolicy,
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout,
+                               QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QSizePolicy,
                                QSpinBox, QStackedWidget, QVBoxLayout, QWidget)
 
 from .. import tools
@@ -26,6 +31,83 @@ from ..utils import human_eta, human_size, human_speed, open_path, open_with, re
 from . import frame, icons, theme
 from .dialogs import MirrorsDialog, _hairline, _Job, _segment_qss, find_urls, looks_like_video_page
 from .hudbar import HudBar
+
+
+class ChoiceRow(QFrame):
+    """A heads-up with choices: "This file is already there: Keep both | Replace | Skip". As toggles (the choice
+    applies when Start is pressed) or as plain buttons (the choice applies at once)."""
+
+    def __init__(self, toggles: bool, on_pick=None, parent=None):
+        super().__init__(parent)
+        self.setObjectName("choiceRow")
+        self.toggles, self.on_pick = toggles, on_pick
+        self.icon = QLabel()
+        self.text = QLabel("")
+        self.text.setWordWrap(True)
+        self.text.setTextFormat(Qt.PlainText)
+        self.row = QHBoxLayout()
+        self.row.setSpacing(0 if toggles else 6)
+        self.row.addStretch(1)
+        top = QHBoxLayout()
+        top.setSpacing(10)
+        top.addWidget(self.icon, 0, Qt.AlignTop)
+        top.addWidget(self.text, 1)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 10, 10)
+        lay.setSpacing(8)
+        lay.addLayout(top)
+        lay.addLayout(self.row)
+        self.group = QButtonGroup(self)
+        self.buttons: dict[str, QPushButton] = {}
+        self._key = None
+        self.choice = ""
+        self.hide()
+        self.restyle()
+
+    def restyle(self):
+        self.setStyleSheet(f"QFrame#choiceRow {{ background: {theme.BANNER}; border: 1px solid {theme.LINE}; "
+                           f"border-radius: {max(4, theme.RADIUS)}px; }}"
+                           f"QFrame#choiceRow QLabel {{ background: transparent; border: none; }}")
+        self.icon.setPixmap(icons.pixmap("copy", theme.TEXT, 18))
+        for i, b in enumerate(self.buttons.values()):
+            if self.toggles:
+                b.setStyleSheet(_segment_qss(i, len(self.buttons)))
+
+    def show_choices(self, key, message: str, options: list[tuple[str, str, str]], current: str = "",
+                     tip: str = "") -> None:
+        """options: [(key, label, tooltip)]. The same key again only updates the text."""
+        if self.text.text() != message:
+            self.text.setText(message)
+        self.text.setToolTip(tip)
+        if key != self._key:
+            self._key = key
+            for b in self.buttons.values():
+                self.group.removeButton(b)
+                b.deleteLater()
+            self.buttons = {}
+            for k, label, tip in options:
+                b = QPushButton(label)
+                b.setToolTip(tip)
+                b.setCursor(Qt.PointingHandCursor)
+                if self.toggles:
+                    b.setCheckable(True)
+                    self.group.addButton(b)
+                    b.clicked.connect(lambda _=False, kk=k: setattr(self, "choice", kk))
+                else:
+                    b.clicked.connect(lambda _=False, kk=k: self.on_pick and self.on_pick(kk))
+                self.row.addWidget(b)
+                self.buttons[k] = b
+            self.choice = current if current in self.buttons else (options[0][0] if options else "")
+            if self.toggles and self.choice:
+                self.buttons[self.choice].setChecked(True)
+            self.restyle()
+        self.show()
+
+    def clear(self) -> None:
+        if self.isVisible() or self._key is not None:
+            self._key = None
+            self.choice = ""
+            self.hide()
 
 
 class DownloadWindow(frame.Frameless, QWidget):
@@ -47,6 +129,7 @@ class DownloadWindow(frame.Frameless, QWidget):
         self._ticket = 0
         self._jobs: list[_Job] = []
         self._finish_done = False             # finished() ran (it may come from the engine and from _tick)
+        self._clash: dict | None = None       # the file is already there (see _find_clash)
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.setWindowIcon(theme.app_icon())
         self.setWindowTitle(APP_NAME)
@@ -224,10 +307,12 @@ class DownloadWindow(frame.Frameless, QWidget):
         buttons.addWidget(self.btn_later)
         buttons.addWidget(self.btn_start)
 
+        self.exists_row = ChoiceRow(toggles=True)
         lay = QVBoxLayout(w)
         lay.setContentsMargins(0, 4, 0, 0)
         lay.setSpacing(12)
         lay.addLayout(self.form)
+        lay.addWidget(self.exists_row)
         lay.addWidget(self.tools_row)
         lay.addWidget(_hairline())
         lay.addLayout(buttons)
@@ -327,11 +412,19 @@ class DownloadWindow(frame.Frameless, QWidget):
         self.quiet_box.toggled.connect(self._quiet)
         self.quiet_box.setObjectName("muted")
         self.quiet_box.hide()
+        self.dup_row = ChoiceRow(toggles=False, on_pick=self._resolve_duplicate)
+        self.net_line = QLabel("")
+        self.net_line.setObjectName("muted")
+        self.net_line.setFont(theme.number_font(8.5))
+        self.net_line.setToolTip("YDM watches the network: when it drops, downloads wait; when it changes, they "
+                                 "reconnect at once (Options → Connection)")
         lay = QVBoxLayout(w)
         lay.setContentsMargins(0, 4, 0, 0)
         lay.setSpacing(14)
         lay.addLayout(addr_row)
         lay.addLayout(grid)
+        lay.addWidget(self.net_line)
+        lay.addWidget(self.dup_row)
         lay.addWidget(self.open_box_p)
         lay.addWidget(self.quiet_box)
         lay.addWidget(_hairline())
@@ -375,10 +468,16 @@ class DownloadWindow(frame.Frameless, QWidget):
         self.adjustSize()
 
     def _prestart(self, url: str):
-        """IDM's trick: download first, ask questions while it runs."""
+        """IDM's trick: download first, ask questions while it runs. With Options → General set to wait, the
+        item only reads the file's name and size until Start is pressed."""
         self._drop_prestart()
+        now = self.settings.prestart
         item = self.manager.add(url, headers=self.headers, filename=self.payload.get("filename") or "",
-                                pending=True)
+                                pending=True, start=now)
+        if not now:
+            if self.payload.get("fileSize"):
+                item.total = int(self.payload["fileSize"])
+            self.manager.peek(item.id)
         self.item_id, self._prestarted_url = item.id, url
 
     def _drop_prestart(self):
@@ -470,14 +569,97 @@ class DownloadWindow(frame.Frameless, QWidget):
             user = self.login_user.text().strip()
             if user and self.form.isRowVisible(4):
                 self.manager.set_login(self.item_id, user, self.login_pass.text(), self.login_keep.isChecked())
-            self.manager.confirm(self.item_id, filename=self.name_edit.text().strip(),
-                                 save_dir=self.dir_edit.text().strip(), start=now)
+            name, folder = self.name_edit.text().strip(), self.dir_edit.text().strip()
+            clash = self._clash if self.exists_row.isVisible() else None
+            if clash:
+                choice = self.exists_row.choice
+                if choice == "skip":
+                    self._skip(clash)
+                    return
+                if choice == "replace":
+                    self.manager.set_on_exists(self.item_id, "replace")
+                    old = clash.get("old")
+                    if clash["kind"] == "link" and old is not None and old.status == Status.COMPLETED:
+                        name = name or old.filename          # download it again over the copy you had
+                        folder = folder or old.save_dir
+                        self.manager.remove(old.id)          # one entry for the file (its file stays: replaced)
+                    elif not name:
+                        name = clash["name"]
+            self.manager.confirm(self.item_id, filename=name, save_dir=folder, start=now)
         self._remember_folder()
         self._prestarted_url = ""                    # confirmed: closing no longer cancels it
         if now and (self.settings.progress_window or auto):
             self._to_progress()
         else:
             self.close()
+
+    def _skip(self, clash: dict):
+        """Skip: no download; the file you have is shown instead."""
+        if self.item_id:
+            self.manager.discard(self.item_id)
+        self.item_id, self._prestarted_url = None, ""
+        path = clash.get("path", "")
+        self.main.banner.show_message(f"Skipped: you already have {os.path.basename(path) or 'this file'}.",
+                                      "copy", [("Show it", lambda: (reveal_in_folder(path), self.main.banner.hide()),
+                                                True), ("Dismiss", self.main.banner.hide, False)])
+        self.close()
+
+    def _find_clash(self, item) -> dict | None:
+        """Is the file already there? The same name in the target folder, or the same link downloaded before."""
+        typed = self.name_edit.text().strip()
+        folder = self.dir_edit.text().strip() or item.dest_dir or item.save_dir or self.manager.resolve_dir(item)
+        name = typed or item.name_taken or item.filename or (self.payload.get("filename") or "")
+        if name and folder:
+            path = os.path.join(folder, name)
+            if os.path.isfile(path) and os.path.normcase(path) != os.path.normcase(item.path or ""):
+                return {"kind": "name", "name": name, "folder": folder, "path": path}
+        old = self.manager.same_url(item.url, exclude=item.id)
+        if old is not None:
+            path = old.path if old.status == Status.COMPLETED and old.path and os.path.isfile(old.path) else ""
+            if path or old.status != Status.COMPLETED:
+                return {"kind": "link", "name": old.filename or old.title, "folder": old.save_dir, "path": path,
+                        "old": old}
+        return None
+
+    def _show_clash(self, item):
+        clash = self._find_clash(item)
+        self._clash = clash
+        was = self.exists_row.isVisible()
+        if not clash:
+            self.exists_row.clear()
+            if was:
+                self.adjustSize()
+            return
+        default = self.settings.existing_action if self.settings.existing_action != "ask" else "keep"
+        where = _folder_name(clash["folder"])
+        if clash["kind"] == "name":
+            msg = f"{clash['name']} is already in {where}."
+            opts = [("keep", "Keep both", "Save this one with a number added to its name"),
+                    ("replace", "Replace", "Overwrite the file that's there when this one is complete"),
+                    ("skip", "Skip", "Don't download it: you have it")]
+        elif clash["path"]:
+            when = datetime.fromtimestamp(clash["old"].finished or clash["old"].added).strftime("%d %b %Y")
+            msg = f"You downloaded this link before: {clash['name']} ({when}, in {where})."
+            opts = [("keep", "Keep both", "Download it again as a new file"),
+                    ("replace", "Replace", "Download it again over the copy you have"),
+                    ("skip", "Skip", "Don't download it: show the copy you have")]
+        else:
+            msg = f"This link is already in your list ({clash['old'].label.lower()}): {clash['name'] or 'unnamed'}."
+            opts = [("keep", "Download again", "A second download of the same link"),
+                    ("skip", "Skip", "Don't add it again")]
+            default = "skip" if default == "skip" else "keep"
+        self.exists_row.show_choices((clash["kind"], clash["path"], clash["name"]), msg, opts, default,
+                                     tip=clash.get("path") or clash["folder"])
+        if not was:
+            self.adjustSize()
+
+    def _resolve_duplicate(self, choice: str):
+        item = self._item()
+        if item:
+            self.manager.resolve_duplicate(item.id, choice)
+            self.dup_row.clear()
+            self._tick()
+            self.adjustSize()
 
     # --------------------------------------------------------- progress phase
     def _to_progress(self):
@@ -617,6 +799,8 @@ class DownloadWindow(frame.Frameless, QWidget):
             self.manager.restart(item.id)
 
     def apply_theme(self):
+        self.exists_row.restyle()
+        self.dup_row.restyle()
         self.btn_file.setStyleSheet(_segment_qss(0, 2))
         self.btn_video.setStyleSheet(_segment_qss(1, 2))
         self.setStyleSheet(f"DownloadWindow {{ background: {theme.BG}; }}")
@@ -685,6 +869,8 @@ class DownloadWindow(frame.Frameless, QWidget):
             title = f"{pct} {name}".strip()
         elif item.status == Status.ERROR:
             bar, title = "Stopped", name or APP_NAME
+        elif item.pending and item.status == Status.PAUSED:
+            bar, title = "Waiting for Start", name or APP_NAME
         else:
             bar, title = item.status, name or APP_NAME
         if self.titlebar.label.text() != bar:
@@ -694,7 +880,9 @@ class DownloadWindow(frame.Frameless, QWidget):
 
     def _tick_setup(self, item):
         if item.filename and not self.name_edit.text():
-            self.name_edit.setPlaceholderText(item.filename)
+            self.name_edit.setPlaceholderText(item.name_taken or item.filename)
+        if not self._video():
+            self._show_clash(item)
         if item.needs_login:
             self._show_login(focus=not self.login_user.text())
             self.live.setText("This server asks for a login: enter it and press Start.")
@@ -707,6 +895,12 @@ class DownloadWindow(frame.Frameless, QWidget):
                 else human_size(item.downloaded)
             speed = human_speed(item.speed)
             self.live.setText(f"Already downloading  ·  {got}" + (f"  ·  {speed}" if speed else ""))
+        elif item.status == Status.PAUSED and item.pending:            # waits for Start (Options → General)
+            size = f"{human_size(item.total)}  ·  " if item.total > 0 else ""
+            self.live.setText(f"{size}Nothing is downloaded until you press Start download." if item.filename
+                              or item.total > 0 else "Reading the file's name and size…")
+        elif item.note:
+            self.live.setText(item.note)
         else:
             self.live.setText("Connecting…")
 
@@ -746,9 +940,25 @@ class DownloadWindow(frame.Frameless, QWidget):
         elif item.status == Status.ERROR:
             self.live.setText(f"Stopped: {item.error}")
             self.live.setStyleSheet(f"color: {theme.INK['Error']};")
+        elif item.note and item.status != Status.DOWNLOADING:
+            self.live.setText(item.note)
+            self.live.setStyleSheet(f"color: {theme.INK['Paused']};")
         else:
-            self.live.setText(item.status if item.status != Status.DOWNLOADING else "")
+            self.live.setText(item.label if item.status != Status.DOWNLOADING else (item.note or ""))
             self.live.setStyleSheet("")
+        if done and item.note and not item.duplicate_of:
+            self.live.setText(f"Download complete. {item.note}.")
+        self._tick_network(item, done)
+        if done and item.duplicate_of:
+            other = item.duplicate_of
+            self.dup_row.show_choices(("dup", other), f"This is the same file as {os.path.basename(other)} "
+                                                      f"(in {_folder_name(os.path.dirname(other))}).",
+                                      [("keep", "Keep both", "Keep both copies"),
+                                       ("skip", "Delete this copy", "Keep the one you had; this new copy goes"),
+                                       ("replace", "Delete the old one", "Keep this one; the old copy goes")],
+                                      tip=other)
+        else:
+            self.dup_row.clear()
         self.live.setVisible(bool(self.live.text()))      # no empty line under the bar while it runs
         paused = item.status in (Status.PAUSED, Status.ERROR)
         self.btn_pause.setText(" Resume" if paused else " Pause")
@@ -767,6 +977,26 @@ class DownloadWindow(frame.Frameless, QWidget):
         self.addr.setText(fm.elidedText(item.url, Qt.ElideMiddle, max(120, self.addr.width())))
         self.addr.setToolTip(item.url)
 
+    def _tick_network(self, item, done: bool):
+        watching = self.settings.watch_network and self.manager.net.running
+        if not watching or done:
+            self.net_line.hide()
+            return
+        net = self.manager.network
+        events = self.manager.stats.recent_events(1)
+        recent = events[0] if events and time.time() - events[0]["t"] < 600 else None
+        if self.manager.offline or not net.online:
+            text = "Network  ·  offline: this download waits and goes on when the network is back"
+        else:
+            text = f"Network  ·  {net.label}"
+            if recent and recent["kind"] == "changed":
+                text += f"  ·  changed at {datetime.fromtimestamp(recent['t']).strftime('%H:%M')}: reconnected"
+            elif recent and recent["kind"] == "online":
+                text += f"  ·  back at {datetime.fromtimestamp(recent['t']).strftime('%H:%M')}"
+        if self.net_line.text() != text:
+            self.net_line.setText(text)
+        self.net_line.show()
+
     # ------------------------------------------------------------- lifecycle
     def showEvent(self, event):
         theme.apply_window_chrome(self)
@@ -784,6 +1014,12 @@ class DownloadWindow(frame.Frameless, QWidget):
             self._drop_prestart()       # closed without confirming: cancel and clean up
         self.closed.emit(self)
         super().closeEvent(event)
+
+
+def _folder_name(folder: str) -> str:
+    """"Downloads", "Music": a folder by its own name (the full path is in the tooltip)."""
+    folder = os.path.normpath(folder or "")
+    return os.path.basename(folder) or folder
 
 
 def _elide(label: QLabel, text: str, width: int) -> str:

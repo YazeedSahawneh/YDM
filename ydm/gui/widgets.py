@@ -175,7 +175,6 @@ class SpeedMeter(QWidget):
     def paintEvent(self, _event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        w, h = self.width(), self.height()
         text = human_speed(self.speed) or "0 B/s"
         p.setFont(self._big)
         p.setPen(QColor(theme.TEXT if self.speed > 0 else theme.MUTED))

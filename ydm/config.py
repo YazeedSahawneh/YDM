@@ -12,7 +12,7 @@ from pathlib import Path
 
 APP_NAME = "YDM"
 APP_TITLE = "YDM — Download Manager"
-APP_VERSION = "1.9.1"
+APP_VERSION = "1.10.0"
 DEFAULT_PORT = 9614
 ACCENT = "#FFB547"          # amber: only on things you can press (buttons, selection)
 SIGNAL = "#3DDBC0"          # meter light: bytes arriving
@@ -102,6 +102,9 @@ class Settings:
     icon_style: str = ""                # "" = the design's; line | thin | duotone
     remember_dir: str = ""              # "remember this folder" in a download window: every download goes here
     compact_view: bool = False          # the main window as a small list of the downloads only
+    prestart: bool = True               # a new link starts downloading while you pick the name/folder
+    existing_action: str = "ask"        # the file is already there: ask | keep (both) | replace | skip
+    watch_network: bool = True          # notice a dropped / changed network: wait, then reconnect
     layout_version: int = 0             # settings migrations done (see load)
 
     @classmethod

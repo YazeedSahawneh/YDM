@@ -14,7 +14,7 @@ from .. import browsers, startup, tools, updater, vault
 from ..config import APP_NAME, APP_VERSION, UPDATE_REPO, Settings
 from ..engine import Status
 from ..engine.auth import LOGINS
-from ..utils import human_size, open_path
+from ..utils import open_path
 from . import frame, hudbar, icons, theme
 
 VIDEO_SITES = ("youtube.com", "youtu.be", "vimeo.com", "tiktok.com", "instagram.com", "facebook.com",
@@ -463,6 +463,23 @@ class SettingsDialog(Dialog):
         self.startup_box.setToolTip("The same switch as YDM in Task Manager → Startup apps")
         self.startup_box.setVisible(startup.supported())
         gf.addRow("", self.startup_box)
+        self.prestart_box = QComboBox()
+        self.prestart_box.addItem("Start downloading right away, while I choose where to save it", True)
+        self.prestart_box.addItem("Wait until I press Start download", False)
+        self.prestart_box.setCurrentIndex(0 if settings.prestart else 1)
+        self.prestart_box.setToolTip("A new download's window asks for the name and the folder. Right away: the "
+                                     "file is already coming down meanwhile (nothing is lost when you pick "
+                                     "another folder). Wait: nothing downloads until you press Start download.")
+        gf.addRow("New downloads", self.prestart_box)
+        self.existing_box = QComboBox()
+        for key, label in (("ask", "Ask me"), ("keep", "Keep both (the new one gets a number)"),
+                           ("replace", "Replace the old file"), ("skip", "Skip the download")):
+            self.existing_box.addItem(label, key)
+        self.existing_box.setCurrentIndex(max(0, self.existing_box.findData(settings.existing_action)))
+        self.existing_box.setToolTip("When a file with the same name is already in the folder, or the same link "
+                                     "was downloaded before, or a finished download turns out to be the same file "
+                                     "as one you have under another name.")
+        gf.addRow("File already there", self.existing_box)
         self.window_box = QCheckBox("Show a small window for each download (progress, then Open / Open folder)")
         self.window_box.setChecked(settings.progress_window)
         gf.addRow("", self.window_box)
@@ -500,6 +517,12 @@ class SettingsDialog(Dialog):
         self.limit.setSpecialValueText("Unlimited")
         self.limit.setValue(settings.speed_limit_kbps)
         cf.addRow("Speed limit", self.limit)
+        self.net_box = QCheckBox("Watch the network: wait when it drops, reconnect at once when it changes")
+        self.net_box.setChecked(settings.watch_network)
+        self.net_box.setToolTip("Wi-Fi to cable, another Wi-Fi, a VPN: the old connections are dead, so YDM "
+                                "reconnects right away instead of waiting for them to time out. Downloads carry on "
+                                "where they were. The Dashboard lists every change.")
+        cf.addRow("Network", self.net_box)
 
         # Scheduler
         sc, sf = self._page("Scheduler", "Unfinished and queued downloads start at the start time and pause at "
@@ -525,7 +548,8 @@ class SettingsDialog(Dialog):
         # Browser
         b, bf = self._page("Browser", "The YDM extension hands browser downloads and videos to this app, "
                                       "so you never copy a link by hand.")
-        self.confirm_box = QCheckBox("Ask where to save files sent from the browser (they start downloading meanwhile)")
+        self.confirm_box = QCheckBox("Ask where to save files sent from the browser (Options → General: start "
+                                     "right away or wait)")
         self.confirm_box.setChecked(settings.show_add_dialog)
         bf.addRow("", self.confirm_box)
         self.port = QSpinBox()
@@ -986,6 +1010,9 @@ class SettingsDialog(Dialog):
         s.show_add_dialog = self.confirm_box.isChecked()
         s.auto_update = self.auto_box.isChecked()
         s.progress_window = self.window_box.isChecked()
+        s.prestart = bool(self.prestart_box.currentData())
+        s.existing_action = self.existing_box.currentData()
+        s.watch_network = self.net_box.isChecked()
         s.proxy_mode = self.proxy_mode.currentData()
         s.proxy_host = self.proxy_host.text().strip()
         s.proxy_port = self.proxy_port.value()

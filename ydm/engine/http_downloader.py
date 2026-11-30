@@ -325,7 +325,13 @@ class HttpDownloader:
         if not item.save_dir:
             item.save_dir = self.resolve_dir(item)
         Path(item.save_dir).mkdir(parents=True, exist_ok=True)
-        final = unique_path(Path(item.save_dir) / item.filename)
+        wanted = Path(item.save_dir) / item.filename
+        if item.on_exists == "replace" and not Path(str(wanted) + ".ydm").exists():
+            final = wanted                  # the old file is overwritten when this one is complete
+        else:
+            final = unique_path(wanted)
+            if final != wanted and wanted.exists():
+                item.name_taken = wanted.name
         item.filename = final.name
 
         item.total = total
@@ -805,11 +811,16 @@ class HttpDownloader:
         # name/folder picked while the download was already running take effect now
         final = Path(item.dest_dir or item.save_dir) / (item.dest_name or item.filename)
         final.parent.mkdir(parents=True, exist_ok=True)
-        if final.exists():              # something appeared there meanwhile
-            final = unique_path(final)
+        if final.exists() and not (item.on_exists == "replace" and final.is_file()):
+            final = unique_path(final)  # something appeared there meanwhile
         try:
-            os.replace(part, final)
+            os.replace(part, final)     # with "replace" this overwrites the old file
         except OSError:
+            if final.exists() and item.on_exists == "replace":
+                try:
+                    os.remove(final)    # in use or another drive: make room, then move
+                except OSError:
+                    final = unique_path(final)
             shutil.move(part, final)    # another drive
         item.save_dir, item.filename = str(final.parent), final.name
         item.dest_dir = item.dest_name = ""

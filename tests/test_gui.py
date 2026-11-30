@@ -294,5 +294,109 @@ w.grab().save(f"{out}/box-select.png")
 QTest.mouseRelease(vp, _Qt.LeftButton, _Qt.NoModifier, QPoint(a.x() + 60, b.y())); pump(0.1)
 assert picked() == [0, 1, 2, 3] and not t._band.isVisible() and len(w._selected_ids()) == 4, picked()
 print("box selection OK")
+
+# 1.10: Options → General: start right away or wait; the file is already there; the same file under another name
+sd = SettingsDialog(s, w)
+assert sd.prestart_box.currentIndex() == 0 and sd.existing_box.currentData() == "ask" and sd.net_box.isChecked()
+sd.prestart_box.setCurrentIndex(1); sd.existing_box.setCurrentIndex(sd.existing_box.findData("replace"))
+sd.net_box.setChecked(False)
+got = sd.updated_settings(); assert got.prestart is False and got.existing_action == "replace" and not got.watch_network
+sd.close()
+s.prestart, s.existing_action, s.watch_network = False, "ask", True
+dl = s.download_dir
+os.makedirs(dl, exist_ok=True)
+for f in os.listdir(dl):
+    if f.startswith(("wait", "here", "dupA", "dupB")):
+        os.remove(os.path.join(dl, f))
+ww = w.open_download_window(url=base + "/wait.bin"); pump(1.5)
+wi = m.get(ww.item_id)
+assert wi.pending and wi.status == Status.PAUSED and wi.downloaded == 0, (wi.status, wi.downloaded)
+assert wi.total == len(DATA) and wi.filename == "wait.bin" and "until you press Start" in ww.live.text(), ww.live.text()
+ww.grab().save(f"{out}/wait-for-start.png")
+ww._start(True); pump(0.3)
+assert not wi.pending and wi.id in m._running
+end = time.time() + 30
+while wi.status != Status.COMPLETED and time.time() < end: pump(0.2)
+assert wi.status == Status.COMPLETED and os.path.getsize(wi.path) == len(DATA)
+ww.close(); pump(0.2)
+print("waits for Start OK")
+
+s.prestart = True
+open(os.path.join(dl, "here.bin"), "wb").write(b"old" * 1000)
+hw = w.open_download_window(url=base + "/here.bin"); pump(1.2)
+assert hw.exists_row.isVisible() and "here.bin is already in" in hw.exists_row.text.text(), hw.exists_row.text.text()
+assert list(hw.exists_row.buttons) == ["keep", "replace", "skip"] and hw.exists_row.choice == "keep"
+hw.grab().save(f"{out}/already-there.png")
+hw.exists_row.buttons["replace"].click(); hw._start(True); pump(0.3)
+hi = m.get(hw.item_id)
+end = time.time() + 30
+while hi.status != Status.COMPLETED and time.time() < end: pump(0.2)
+assert hi.path == os.path.join(dl, "here.bin") and os.path.getsize(hi.path) == len(DATA), hi.path    # replaced
+assert not [f for f in os.listdir(dl) if f.startswith("here (")]
+hw.close(); pump(0.2)
+n_items = len(m.items())
+sw = w.open_download_window(url=base + "/here.bin"); pump(1.2)
+assert sw.exists_row.isVisible()
+sw.exists_row.buttons["skip"].click(); sw._start(True); pump(1.0)
+assert sw not in w._windows                                              # closed (and deleted)
+assert w.banner.isVisible() and "Skipped" in w.banner.text.text() and len(m.items()) <= n_items
+w.banner.hide()
+print("already there: replace, skip OK")
+
+da = m.add(base + "/dupA.bin");
+end = time.time() + 30
+while da.status != Status.COMPLETED and time.time() < end: pump(0.2)
+dw = w.open_download_window(url=base + "/dupB.bin"); pump(0.6)
+dw._start(True); db = m.get(dw.item_id)
+end = time.time() + 30
+while not db.duplicate_of and time.time() < end: pump(0.2)
+pump(0.5)
+twin = db.duplicate_of                     # every address here serves the same bytes: any earlier copy matches
+from ydm.utils import same_content
+assert twin and same_content(twin, db.path) and dw.dup_row.isVisible(), (twin, dw.dup_row.isVisible())
+assert f"same file as {os.path.basename(twin)}" in dw.dup_row.text.text()
+dw.grab().save(f"{out}/duplicate.png")
+dw.dup_row.buttons["skip"].click(); pump(0.4)
+assert not os.path.exists(os.path.join(dl, "dupB.bin")) and db.path == twin and not dw.dup_row.isVisible()
+assert "already had" in dw.live.text(), dw.live.text()
+dw.close(); pump(0.2)
+print("same file under another name OK")
+
+s.existing_action = "skip"; s.show_add_dialog = False
+before = len(m.items())
+w.handle_browser_request({"url": base + "/here.bin?again", "kind": "file", "filename": "here.bin", "quick": True})
+pump(0.3)
+assert len(m.items()) == before and "Skipped here.bin" in w.banner.text.text()
+w.banner.hide(); s.existing_action = "ask"
+print("browser download that's already there: skipped OK")
+
+from ydm.engine.netwatch import NetState, NetWatch
+now_net = [NetState(True, "10.1.1.2", "Home")]
+m.net.stop(); m.net = NetWatch(m._net_changed, reader=lambda: now_net[0], confirm=1); m.net.state = now_net[0]
+m.net._thread = threading.Thread(target=lambda: None); m.net._thread.start()
+now_net[0] = NetState(False); m.net.poll(); pump(0.4)
+assert m.offline and w.banner.isVisible() and "No network" in w.banner.text.text()
+now_net[0] = NetState(True, "10.1.1.2", "Home"); m.net.poll(); pump(0.4)
+assert not m.offline and not w.banner.isVisible()
+now_net[0] = NetState(True, "10.9.9.9", "Office"); m.net.poll(); pump(0.4)
+assert "Network changed" in w.banner.text.text() and "Office" in w.banner.text.text(); w.banner.hide()
+print("network banner OK")
+
+dash = w.open_dashboard(); dash.resize(1240, 900); pump(0.8)
+assert dash.isVisible() and dash.t_all.value.text() not in ("—", "0 B"), dash.t_all.value.text()
+assert dash.t_files.value.text() != "0" and dash.table.rowCount() > 0 and dash.types.rows
+assert sum(b for _t, b in dash.chart.series) > 0 and "in the last 24 hours" in dash.bw_sub.text()
+assert "Changed" in dash.events.text() and "Dropped" in dash.events.text(), dash.events.text()
+for b, (key, _l) in zip(dash._span_buttons, __import__("ydm.gui.dashboard", fromlist=["x"]).SPAN_LABELS):
+    b.click(); pump(0.15)
+    assert dash.span == key and len(dash.chart.series) in (60, 24, 168, 30)
+dash._span_buttons[1].click(); pump(0.3)
+dash.grab().save(f"{out}/dashboard.png")
+w.apply_theme(s.accent, s.signal, s.bar_colors, "light"); pump(0.3); dash.grab().save(f"{out}/dashboard-light.png")
+w.apply_theme(s.accent, s.signal, s.bar_colors, "dark"); pump(0.2)
+assert w.a_dashboard.shortcut().toString() == "Ctrl+Shift+D"
+dash.close(); pump(0.3)
+assert w._dashboard is None
+print("dashboard OK")
 server.stop(); m.shutdown()
 print("GUI OK")

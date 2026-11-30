@@ -9,11 +9,12 @@ run.bat                          :: first run creates .venv and installs require
 .venv\Scripts\python main.py     :: run with a console (to see errors)
 .venv\Scripts\python tests\test_engine.py   :: engine tests (local range server, ~30 s)
 .venv\Scripts\python tests\test_gui.py      :: offscreen GUI smoke test + local endpoint
+.venv\Scripts\python tests\test_qa.py       :: QA walk-through: every action, menu, dialog, option, window (~1 min)
 build.bat                        :: PyInstaller → dist\YDM\YDM.exe, then Inno Setup → dist\YDM-Setup-<ver>.exe
 python make_icons.py             :: redraw icons after changing ACCENT
 ```
 
-The tests are plain scripts, not pytest. Each one prints `ALL GOOD` / `GUI OK` on success and exits non-zero on failure. **Run `tests/test_engine.py` after any change under `ydm/engine/`.** It checks SHA-256 of downloaded files against the source, so it catches corruption from segment math. The FTP part needs `pip install pyftpdlib` (test-only; skipped without it).
+The tests are plain scripts, not pytest. Each one prints `ALL GOOD` / `GUI OK` / `QA OK` on success and exits non-zero on failure. `test_qa.py` replaces everything that would leave the test (opening files, the browser, network checks, tool installs, shutdown) with recorders and fails on any exception raised inside Qt handlers; give a new menu item, dialog or button a line there. **Run `tests/test_engine.py` after any change under `ydm/engine/`.** It checks SHA-256 of downloaded files against the source, so it catches corruption from segment math. The FTP part needs `pip install pyftpdlib` (test-only; skipped without it).
 
 ## Architecture
 
@@ -22,7 +23,11 @@ main.py                         single-instance check (pings the port), starts Q
 ydm/config.py                   APP_NAME, ACCENT, CATEGORIES, Settings dataclass (%APPDATA%\YDM\settings.json)
 ydm/server.py                   127.0.0.1:9614 — GET /ping, POST /add (extension → app; kind file|video|batch),
                                 POST /info (quality list for the extension's on-page menu), POST /probe (can YDM fetch it?)
-ydm/engine/linkcheck.py         check(url, headers, mime): a 1-byte GET to see if YDM can fetch a link without the browser
+ydm/engine/linkcheck.py         check(url, headers, mime): a 1-byte GET to see if YDM can fetch a link without the browser;
+                                peek(url, headers): the file's name and size (a download that waits for Start)
+ydm/engine/stats.py             analytics (stats.json): bytes per minute/hour/day, one record per finished download, network events
+ydm/engine/netwatch.py          NetWatch: offline / online / changed network (local route address + Wi-Fi name), confirmed twice
+ydm/gui/dashboard.py            the analytics window (tiles, bandwidth columns, by-type bars, sites, network, recent table)
 ydm/tools.py                    FFmpeg/Deno install into %APPDATA%\YDM	ools, yt-dlp zip override (hot update)
 ydm/updater.py                  GitHub Releases (UPDATE_REPO) check → download setup → silent install /RELAUNCH
 ydm/engine/item.py              DownloadItem / Segment dataclasses (persisted to downloads.json)
@@ -72,13 +77,22 @@ extension/                      MV3: background.js (catch downloads, media sniff
 ### The list
 `widgets.DownloadTable` (a `QTableView`) adds box selection: a press records the point in list coordinates (scroll included), a drag past `startDragDistance` draws `_Band` (accent, read at paint time) and selects every row the box's height touches (`verticalHeader().logicalIndexAt`), Ctrl adds to the earlier selection, Esc restores it, a timer scrolls near the top/bottom edge. While `table.selecting` is on, `MainWindow.refresh` doesn't refresh the model (rows moving under the box would confuse it).
 
+### Analytics
+`manager._update_speeds` (every 0.5 s) hands each tick's new bytes to `stats.add_bytes` and the total speed to `note_speed`; `_settle` (when a download stops) counts what came in since the last tick, so a download quicker than a tick still counts (bytes, `active_seconds`, `peak_speed`). `item.active_seconds` / `item.peak_speed` are persisted, so a resumed download keeps its time and top speed. On completion `stats.record(item)` stores {name, category, size, seconds, avg, peak, host}; `stats.backfill` adds finished items from before 1.10 (no speed). `Stats` is its own file, so *Clear finished* keeps the history; the dashboard's *Clear history* empties it. Charts read the theme at paint time; marks use `theme.INK["Downloading"]` (the signal as it reads on the ground).
+
+### The file is already there
+Three cases, one setting (`Settings.existing_action`: ask | keep | replace | skip). Same name in the folder: `_layout` keeps both (`unique_path`) and remembers the taken name in `item.name_taken`; `item.on_exists == "replace"` writes the wanted name and `_finalize` / `_move_finished` overwrite. Same link before: `manager.same_url`. Same bytes under another name (after it finishes): `_check_duplicate` → `_same_content` (finished list items and files in the same folder of the same size, `utils.same_content`: whole up to 256 MB, 24 samples beyond) sets `item.duplicate_of` and emits "duplicate"; `resolve_duplicate(keep|skip|replace)` (skip: this entry now stands for the file you had; an older entry for that file leaves the list). The download window shows `ChoiceRow`s: before Start (toggles, applied by `_start`) and after a duplicate finishes (buttons). Quick browser adds without a window follow the setting (`MainWindow._quick_clash`); "ask" opens the window.
+
+### Network
+`NetWatch` (own thread, every 2 s, a reading must repeat) calls `manager._net_changed`: offline → `_hold_running` (pause, note "Waiting for the network", requeue; `_fill_slots` waits while `offline`), online → `_back_online`, changed → reconnect at once (pause + requeue, they continue from their progress). `item.note` (runtime) shows in the Status column (`item.label`) and the download window. A download that fails while offline goes back to the queue instead of the error state. Every change is a stats event (the dashboard lists them). Tests replace the reader (`NetWatch(reader=…)`) and call `poll()`.
+
 ### Threading rules
 - The engine is plain `threading`. The GUI polls `manager.items()` every 500 ms with a `QTimer`. Never touch Qt widgets from engine threads. Use the `MainWindow.item_event` / `browser_request` signals.
 - `HttpDownloader._lock` guards segment boundaries and `item.downloaded`. **Replace `item.segments` with a new list instead of mutating it in place** (the save thread iterates it).
 - Pausing = `downloader.stop()` sets an Event. Workers check it per chunk. Status becomes `Paused`.
 
 ### Pre-start (IDM-style)
-A link from the browser or Add URL starts downloading immediately as a `pending` item (hidden from the list, see `DownloadManager.visible()`). `DownloadWindow` shows it filling while the user picks a name/folder. `confirm()` stores them in `dest_name`/`dest_dir`, which `_finalize()` applies at the end, so no bytes are thrown away. Cancel/close calls `discard()`. Pending items left over from a crash are deleted on load.
+With `Settings.prestart` off, the pending item is added with `start=False` (status Paused, the queue skips pending items) and `manager.peek` reads its name and size; `confirm` on an item that fetched nothing sets `filename`/`save_dir` directly (no `dest_*`). Otherwise a link from the browser or Add URL starts downloading immediately as a `pending` item (hidden from the list, see `DownloadManager.visible()`). `DownloadWindow` shows it filling while the user picks a name/folder. `confirm()` stores them in `dest_name`/`dest_dir`, which `_finalize()` applies at the end, so no bytes are thrown away. Cancel/close calls `discard()`. Pending items left over from a crash are deleted on load.
 
 ### Speed notes (measured)
 - Never `fh.truncate()` to pre-allocate on Windows: it writes zeros (about 3 s per GB before the first byte). `_set_size_sparse` uses `SetEndOfFile` on a sparse file (4 GB in ~0 ms). The engine test asserts this.
