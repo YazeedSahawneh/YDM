@@ -398,5 +398,80 @@ assert w.a_dashboard.shortcut().toString() == "Ctrl+Shift+D"
 dash.close(); pump(0.3)
 assert w._dashboard is None
 print("dashboard OK")
+
+# ---- 1.11: a new YDM is found by itself ------------------------------------------------------------------------
+from pathlib import Path
+import ydm.gui.main_window as mwm
+from ydm import updater
+upd_dir = Path(tempfile.mkdtemp())
+ready = upd_dir / "YDM-Setup-9.9.9.exe"; ready.write_bytes(b"x" * 10)
+checks = []
+saved = (updater.check, updater.download, updater.can_install, updater.enabled)
+updater.check = lambda *a, **k: (checks.append(1), updater.Release("9.9.9", "https://example.invalid/YDM-Setup-9.9.9.exe", "", 10))[1]
+updater.download = lambda rel, *a, **k: ready
+updater.can_install = lambda: True
+updater.enabled = lambda: True
+restarts = []
+w.restart_to_update = lambda: restarts.append(1)
+s.auto_update = True; s.update_install = "ask"; s.last_update_check = 0
+def settle_update():
+    end = time.time() + 10
+    while "update" in w._jobs and time.time() < end: pump(0.05)
+    pump(0.1)
+assert w._maint_timer.isActive() and w._maint_timer.interval() == mwm.MAINTENANCE_TICK * 1000
+w._maintenance(starting=True); settle_update()
+assert checks == [1], checks
+assert w.a_install_update.isVisible() and "9.9.9" in w.a_install_update.text()
+assert w.banner.isVisible() and "9.9.9 is ready to install" in w.banner.text.text()
+assert w.a_install_update in w._tray_menu.actions()
+w.refresh(); assert "9.9.9 is ready" in w.tray.toolTip()
+w._maintenance(); settle_update(); assert checks == [1], "checked again within 4 hours"
+s.last_update_check -= mwm.UPDATE_EVERY + 1
+w._maintenance(); settle_update(); assert checks == [1, 1], "no check after 4 hours"
+[b for b in w.banner._buttons if b.text() == "Later"][0].click(); pump(0.1)
+assert not w.banner.isVisible() and w._update_snooze > time.time()
+s.last_update_check = 0
+w._maintenance(); settle_update()
+assert len(checks) == 3 and not w.banner.isVisible(), "Later: the same version nags again"
+assert w.a_install_update.isVisible()
+w.check_for_updates(manual=True); settle_update()
+assert w.banner.isVisible() and "ready to install" in w.banner.text.text(), "a manual check always answers"
+# a manual check while the automatic one runs: still answers
+w.banner.hide(); w._jobs.add("update"); w.check_for_updates(manual=True)
+assert w.banner.isVisible() and "Checking" in w.banner.text.text() and w._manual_update; w._jobs.discard("update")
+# install by itself: waits for a quiet moment, counts down, Not now
+s.update_install = "idle"; w._update_snooze = 0; w._update_version = ""; w._manual_update = False; w.banner.hide()
+busy = [True]
+w._busy_for_update = lambda: busy[0]
+w._update_ready("9.9.9", ready)
+assert w._idle_timer.isActive()
+for _ in range(3): w._idle_tick()
+assert w._idle_countdown == 0 and not restarts, "counted down while busy"
+busy[0] = False
+w._idle_tick(); assert w._idle_countdown == mwm.IDLE_COUNTDOWN - 1 and "Installing YDM 9.9.9 in" in w.banner.text.text()
+busy[0] = True; w._idle_tick(); assert w._idle_countdown == 0 and not w.banner.isVisible(), "a download started: wait again"
+busy[0] = False
+for _ in range(mwm.IDLE_COUNTDOWN + 2): w._idle_tick()
+assert restarts == [1] and not w._idle_timer.isActive()
+w._update_ready("9.9.9", ready); w._idle_tick()
+[b for b in w.banner._buttons if b.text() == "Not now"][0].click(); pump(0.1)
+assert not w._idle_timer.isActive() and not w.banner.isVisible() and restarts == [1]
+# settings page: the two choices
+sd = SettingsDialog(s, w)
+assert sd.install_box.currentData() == "idle" and sd.install_box.isEnabled()
+sd.install_box.setCurrentIndex(sd.install_box.findData("ask")); sd.auto_box.setChecked(False)
+got = sd.updated_settings(); assert got.update_install == "ask" and not got.auto_update and not sd.install_box.isEnabled()
+sd.close()
+# the installer is fetched once: a later check finds it ready
+updater.check, updater.download, updater.can_install, updater.enabled = saved
+import ydm.updater as updmod
+orig_tools_dir = updmod.tools_dir
+updmod.tools_dir = lambda: upd_dir
+(upd_dir / "updates").mkdir(); (upd_dir / "updates" / "YDM-Setup-9.9.9.exe").write_bytes(b"y" * 10)
+(upd_dir / "updates" / "YDM-Setup-1.0.0.exe").write_bytes(b"old")
+got = updater.download(updater.Release("9.9.9", "https://example.invalid/never", "", 10))
+assert got.name == "YDM-Setup-9.9.9.exe" and not (upd_dir / "updates" / "YDM-Setup-1.0.0.exe").exists()
+updmod.tools_dir = orig_tools_dir
+print("updates by themselves OK")
 server.stop(); m.shutdown()
 print("GUI OK")

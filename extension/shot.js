@@ -1,5 +1,6 @@
 // The screenshot editor: stitches the captured screens (from ShotDB) into one picture, lets you crop,
-// draw, highlight, point, box, write and blur, then saves PNG / JPG / PDF or copies the picture.
+// draw, highlight, point, box, write, blur and cover (stickers, caution tape), then saves PNG / JPG / PDF or
+// copies the picture.
 // Only the part of the picture on screen is drawn (one window-sized canvas), so very long pages stay
 // smooth. Edits are kept as shapes in picture coordinates: undo/redo is just the list of shapes.
 
@@ -25,6 +26,8 @@
     text: '<path d="M5 7V4.5h14V7M12 4.5v15M9 19.5h6"/>',
     blur: '<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 12h16M12 4v16"/>' +
           '<path d="M4.8 4.8h6.4v6.4H4.8zM12.8 12.8h6.4v6.4h-6.4z" fill="currentColor" stroke="none" opacity=".45"/>',
+    sticker: '<path d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5V14l-6 6H6.5A2.5 2.5 0 0 1 4 17.5z"/>' +
+             '<path d="M14 20v-3.5a2.5 2.5 0 0 1 2.5-2.5H20"/><path d="M8 9.5h8M8 13h4"/>',
     undo: '<path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>',
     redo: '<path d="M15 14l5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/>',
     minus: '<path d="M5 12h14"/>',
@@ -40,7 +43,16 @@
   const TOOLS = [["select", "Select: move shapes, double-click text to edit it, drag empty space to scroll", "V"],
                  ["crop", "Crop", "C"], ["pen", "Pen", "P"], ["marker", "Highlighter", "M"], ["arrow", "Arrow", "A"],
                  ["box", "Box (Shift: square)", "R"], ["ellipse", "Circle (Shift: perfect circle)", "O"], ["text", "Text", "T"],
-                 ["blur", "Blur (hide private things)", "B"]];
+                 ["blur", "Blur (hide private things)", "B"],
+                 ["sticker", "Sticker: cover private things with a label or caution tape", "S"]];
+  // [style, name in the menu, its words] (the words can be changed per sticker)
+  const STICKERS = [["sensitive", "Sensitive information", "Sensitive information"],
+                    ["caution", "Caution tape", "Caution"], ["danger", "Danger tape", "Danger"],
+                    ["confidential", "Confidential stamp", "Confidential"], ["redacted", "Black bar", "Redacted"]];
+  let sticker = (() => {
+    try { return { style: "sensitive", text: "", ...JSON.parse(localStorage.getItem("ydm-sticker") || "{}") }; }
+    catch { return { style: "sensitive", text: "" }; }
+  })();
   const COLORS = [["#FF4D4D", "Red"], ["#FFB547", "Amber"], ["#FFE14D", "Yellow"], ["#3DDBC0", "Teal"],
                   ["#4DA3FF", "Blue"], ["#FFFFFF", "White"], ["#111111", "Black"]];
   const SIZES = [[2, "Thin"], [4, "Medium"], [8, "Thick"]];
@@ -340,6 +352,10 @@
       const pad = an.label ? an.fs * 0.3 : 4;
       return { x: an.x - pad, y: an.y - pad, w: an.tw + pad * 2, h: an.th + pad * 2 };
     }
+    if (an.type === "sticker") {                  // room for the sticker's shadow
+      const r = norm(an), s = 14;
+      return { x: r.x - s, y: r.y - s, w: r.w + 2 * s, h: r.h + 2 * s };
+    }
     const r = norm(an);
     return { x: r.x - m, y: r.y - m, w: r.w + 2 * m, h: r.h + 2 * m };
   }
@@ -362,6 +378,217 @@
     x.drawImage(base, r.x, r.y, r.w, r.h, 0, 0, c.width, c.height);
     blurCache.set(an, c);
     return c;
+  }
+
+  // ---- stickers: opaque covers drawn in picture pixels (what's under them is gone in the saved picture) ----
+  const stickerWords = (an) => (an.text || (STICKERS.find(([k]) => k === an.style) || STICKERS[0])[2]).toUpperCase();
+  function fitFont(ctx, text, family, weight, maxW, maxH) {      // the biggest size that fits maxW × maxH
+    ctx.font = `${weight} 100px ${family}`;
+    const w = ctx.measureText(text).width || 1;
+    return Math.max(1, Math.min(maxH, (maxW / w) * 100));
+  }
+  function roundRect(ctx, x, y, w, h, rad) {
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(x, y, w, h, rad); else ctx.rect(x, y, w, h);
+  }
+  function warnSign(ctx, cx, cy, s, fill, mark) {               // a warning triangle with "!"
+    ctx.fillStyle = fill;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - s * 0.5);
+    ctx.lineTo(cx + s * 0.56, cy + s * 0.46);
+    ctx.lineTo(cx - s * 0.56, cy + s * 0.46);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = mark;
+    ctx.fillRect(cx - s * 0.06, cy - s * 0.2, s * 0.12, s * 0.38);
+    ctx.fillRect(cx - s * 0.06, cy + s * 0.25, s * 0.12, s * 0.11);
+  }
+  function eyeOff(ctx, cx, cy, s, ink, ground) {                // "hidden": an eye with a line through it
+    ctx.save();
+    ctx.lineCap = ctx.lineJoin = "round";
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = s * 0.09;
+    ctx.beginPath();
+    ctx.moveTo(cx - s * 0.5, cy);
+    ctx.quadraticCurveTo(cx, cy - s * 0.58, cx + s * 0.5, cy);
+    ctx.quadraticCurveTo(cx, cy + s * 0.58, cx - s * 0.5, cy);
+    ctx.stroke();
+    ctx.fillStyle = ink;
+    ctx.beginPath();
+    ctx.arc(cx, cy, s * 0.14, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = ground;
+    ctx.lineWidth = s * 0.2;
+    ctx.beginPath();
+    ctx.moveTo(cx - s * 0.42, cy + s * 0.42);
+    ctx.lineTo(cx + s * 0.42, cy - s * 0.42);
+    ctx.stroke();
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = s * 0.09;
+    ctx.stroke();
+    ctx.restore();
+  }
+  // tape across the area: one band, or several stacked when the area is tall (each band: hazard
+  // stripes along both edges, the word repeated with warning signs, alternate bands shifted)
+  function drawTape(ctx, r, word, ground, ink) {
+    const n = Math.max(1, Math.round(r.h / Math.max(28, Math.min(72, r.w / 7))));
+    const bh = r.h / n;
+    const family = 'Impact, "Arial Black", "Segoe UI", sans-serif';
+    for (let i = 0; i < n; i++) {
+      const y = r.y + i * bh;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(r.x, y, r.w, bh);
+      ctx.clip();
+      ctx.fillStyle = ground;
+      ctx.fillRect(r.x, y, r.w, bh);
+      const e = Math.max(2, bh * 0.14), sw = e * 1.5;
+      ctx.fillStyle = ink;
+      for (let x = r.x - e - (i % 2) * sw; x < r.x + r.w + e; x += sw * 2) {     // each tape its own stripe phase
+        for (const yy of [y, y + bh - e]) {
+          ctx.beginPath();
+          ctx.moveTo(x, yy + e);
+          ctx.lineTo(x + e, yy);
+          ctx.lineTo(x + e + sw, yy);
+          ctx.lineTo(x + sw, yy + e);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+      const th = bh - 2 * e;
+      if (th >= 5) {
+        let fs = th * 0.74;
+        ctx.font = `400 ${fs}px ${family}`;
+        let ww = ctx.measureText(word).width;
+        const signs = r.w > ww * 1.6;
+        if (ww > r.w * 0.92) {                    // narrow: one word, as big as fits
+          fs = fitFont(ctx, word, family, 400, r.w * 0.92, th * 0.74);
+          ctx.font = `400 ${fs}px ${family}`;
+          ww = ctx.measureText(word).width;
+        }
+        const gap = fs * 0.7, sign = fs * 0.78;
+        const unit = ww + (signs ? gap * 2 + sign : gap * 2);
+        const cy = y + bh / 2;
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = ink;
+        const x0 = r.x + r.w / 2 - ww / 2 + (i % 2 ? unit / 2 : 0);
+        const k = Math.ceil(r.w / unit) + 1;
+        for (let j = -k; j <= k; j++) {
+          const x = x0 + j * unit;
+          if (x > r.x + r.w || x + unit < r.x) continue;
+          ctx.fillStyle = ink;
+          ctx.fillText(word, x, cy + fs * 0.04);
+          if (signs) warnSign(ctx, x + ww + gap + sign / 2, cy, sign, ink, ground);
+        }
+      }
+      ctx.fillStyle = "rgba(255, 255, 255, .16)";             // the plastic's sheen
+      ctx.fillRect(r.x, y + e, r.w, Math.max(1, th * 0.1));
+      ctx.fillStyle = "rgba(0, 0, 0, .12)";
+      ctx.fillRect(r.x, y + bh - e - Math.max(1, th * 0.06), r.w, Math.max(1, th * 0.06));
+      if (i > 0) {                               // stacked tapes: a dark seam so each reads as its own strip
+        ctx.fillStyle = "rgba(0, 0, 0, .55)";
+        ctx.fillRect(r.x, y, r.w, Math.max(1.5, bh * 0.035));
+      }
+      ctx.restore();
+    }
+  }
+  function drawSticker(ctx, an) {
+    const r = norm(an);
+    if (r.w < 1 || r.h < 1) return;
+    const word = stickerWords(an);
+    const rad = Math.min(6, r.w / 6, r.h / 6);
+    ctx.save();
+    if (an.style === "caution" || an.style === "danger") {
+      ctx.shadowColor = "rgba(0, 0, 0, .28)";
+      ctx.shadowBlur = Math.min(8, r.h * 0.1);
+      ctx.shadowOffsetY = ctx.shadowBlur * 0.35;
+      ctx.fillStyle = an.style === "caution" ? "#FFD400" : "#D7261E";
+      ctx.fillRect(r.x, r.y, r.w, r.h);
+      ctx.shadowColor = "transparent";
+      if (an.style === "caution") drawTape(ctx, r, word, "#FFD400", "#141414");
+      else drawTape(ctx, r, word, "#D7261E", "#FFFFFF");
+    } else if (an.style === "redacted") {
+      ctx.fillStyle = "#0B0B0C";
+      ctx.fillRect(r.x, r.y, r.w, r.h);
+      const fam = '"Segoe UI", system-ui, sans-serif';
+      const fs = fitFont(ctx, word, fam, 700, r.w * 0.8 / (1 + 0.12 * word.length * 0.62), r.h * 0.42);
+      if (fs >= 7) {
+        ctx.font = `700 ${fs}px ${fam}`;
+        if ("letterSpacing" in ctx) ctx.letterSpacing = `${fs * 0.12}px`;
+        ctx.fillStyle = "rgba(236, 232, 225, .55)";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(word, r.x + r.w / 2, r.y + r.h / 2 + fs * 0.04);
+      }
+    } else if (an.style === "confidential") {               // a red rubber stamp on a paper patch
+      ctx.shadowColor = "rgba(0, 0, 0, .3)";
+      ctx.shadowBlur = Math.min(10, r.h * 0.1);
+      ctx.shadowOffsetY = ctx.shadowBlur * 0.3;
+      roundRect(ctx, r.x, r.y, r.w, r.h, rad);
+      ctx.fillStyle = "#F6F2E8";
+      ctx.fill();
+      ctx.shadowColor = "transparent";
+      const red = "#C8202B", m = Math.min(r.w, r.h) * 0.12;
+      const fam = '"Arial Black", Impact, "Segoe UI", sans-serif';
+      ctx.translate(r.x + r.w / 2, r.y + r.h / 2);
+      ctx.rotate(r.w > r.h * 1.5 ? -0.06 : -0.12);
+      const fs = fitFont(ctx, word, fam, 900, r.w - m * 3.2, (r.h - m * 2) * 0.62);
+      ctx.font = `900 ${fs}px ${fam}`;
+      const tw = ctx.measureText(word).width, bw = tw + fs * 0.9, bh = fs * 1.55;
+      ctx.strokeStyle = red;
+      ctx.lineWidth = Math.max(1.5, fs * 0.09);
+      ctx.strokeRect(-bw / 2, -bh / 2, bw, bh);
+      ctx.lineWidth = Math.max(1, fs * 0.035);
+      ctx.strokeRect(-bw / 2 + fs * 0.16, -bh / 2 + fs * 0.16, bw - fs * 0.32, bh - fs * 0.32);
+      ctx.fillStyle = red;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(word, 0, fs * 0.05);
+    } else {                                   // "Sensitive information": a printed label, red band with an eye
+      ctx.shadowColor = "rgba(0, 0, 0, .32)";
+      ctx.shadowBlur = Math.min(10, r.h * 0.12);
+      ctx.shadowOffsetY = ctx.shadowBlur * 0.3;
+      roundRect(ctx, r.x, r.y, r.w, r.h, rad);
+      ctx.fillStyle = "#FBFAF6";
+      ctx.fill();
+      ctx.shadowColor = "transparent";
+      ctx.clip();
+      const tall = r.h > r.w * 0.9;
+      const red = "#E0393E";
+      const band = tall ? Math.min(r.h * 0.38, r.w) : Math.min(r.h, r.w * 0.26);
+      ctx.fillStyle = red;
+      if (tall) ctx.fillRect(r.x, r.y, r.w, band); else ctx.fillRect(r.x, r.y, band, r.h);
+      const s = Math.min(band, tall ? r.w : r.h) * 0.56;
+      if (s >= 6) eyeOff(ctx, tall ? r.x + r.w / 2 : r.x + band / 2, tall ? r.y + band / 2 : r.y + r.h / 2, s, "#FFFFFF", red);
+      // the words: one line, or two when that reads bigger
+      const ax = tall ? r.x : r.x + band, aw = tall ? r.w : r.w - band;
+      const ay = tall ? r.y + band : r.y, ah = tall ? r.h - band : r.h;
+      const pad = Math.min(aw, ah) * 0.14;
+      const fam = '"Segoe UI", system-ui, sans-serif';
+      const one = fitFont(ctx, word, fam, 800, aw - pad * 2, (ah - pad * 2) * 0.62);
+      const parts = word.split(" ");
+      let lines = [word], fs = one;
+      if (parts.length > 1) {
+        const cut = Math.ceil(parts.length / 2);
+        const two = [parts.slice(0, cut).join(" "), parts.slice(cut).join(" ")];
+        const longer = two[0].length >= two[1].length ? two[0] : two[1];
+        const fs2 = fitFont(ctx, longer, fam, 800, aw - pad * 2, (ah - pad * 2) / 2 * 0.8);
+        if (fs2 > one * 1.25) { lines = two; fs = fs2; }
+      }
+      if (fs >= 5) {
+        ctx.font = `800 ${fs}px ${fam}`;
+        ctx.fillStyle = "#1B1D21";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        const lh = fs * 1.12, cx = ax + aw / 2, cy = ay + ah / 2;
+        lines.forEach((l, i) => ctx.fillText(l, cx, cy + (i - (lines.length - 1) / 2) * lh + fs * 0.04));
+      }
+      ctx.strokeStyle = "rgba(0, 0, 0, .14)";
+      ctx.lineWidth = 1;
+      roundRect(ctx, r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1, rad);
+      ctx.stroke();
+    }
+    ctx.restore();
   }
 
   function drawShape(ctx, an, live = false) {
@@ -420,6 +647,8 @@
         ctx.imageSmoothingEnabled = false;
         ctx.drawImage(pixelated(an), r.x, r.y, r.w, r.h);
       }
+    } else if (an.type === "sticker") {
+      drawSticker(ctx, an);
     } else if (an.type === "text") {
       ctx.font = fontOf(an);
       ctx.textBaseline = "top";
@@ -500,6 +729,7 @@
     if (t !== "select") selected = -1;
     tool = t;
     document.querySelectorAll("[data-tool]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.tool === t)));
+    showStickerOpts(t === "sticker" ? sticker : null);
     stage.style.cursor = cursorFor(t);
     paint();
   }
@@ -557,7 +787,7 @@
   function restyleSelected(changes) {             // colour / size / font picked while a shape is selected
     if (selected < 0 || !doc.annots[selected]) return;
     const an = doc.annots[selected];
-    if (an.type === "blur") return;
+    if (an.type === "blur" || an.type === "sticker") return;
     const delta = changes(an);
     if (!delta) return;
     change(() => {
@@ -597,6 +827,7 @@
       const i = hit(p);
       selected = i;
       if (i >= 0 && doc.annots[i].type === "text") showTextStyle(doc.annots[i]);
+      showStickerOpts(i >= 0 && doc.annots[i].type === "sticker" ? doc.annots[i] : null);
       if (i >= 0) {
         moving = { i, from: [p.x, p.y], base: doc.annots[i], started: false };
         stage.setPointerCapture(e.pointerId);
@@ -622,6 +853,7 @@
     const lw = size / z;
     if (tool === "pen" || tool === "marker") draft = { type: tool, color, lw: tool === "marker" ? lw * 3.5 : lw, pts: [[p.x, p.y]] };
     else draft = { type: tool, color, lw, ax: p.x, ay: p.y, bx: p.x, by: p.y };
+    if (tool === "sticker") Object.assign(draft, { style: sticker.style, text: sticker.text });
     $("cropBar").hidden = true;
     paint();
   });
@@ -765,6 +997,28 @@
       background: typing.label ? typing.color : "rgba(18, 20, 23, .35)", width: "60px", height: `${px * 1.3}px`,
     });
     fitTextBox();
+  }
+  function showStickerOpts(an) {                  // the sticker menu follows the tool / the selected sticker
+    document.querySelector(".tools").classList.toggle("sticker-mode", !!an);
+    if (!an) return;
+    $("stickerStyle").value = an.style;
+    $("stickerText").value = an.text || "";
+    $("stickerText").placeholder = (STICKERS.find(([k]) => k === an.style) || STICKERS[0])[2];
+  }
+  let stickerTyping = false;                     // the words box has made its undo step since it got focus
+  function setSticker(changes) {                  // style / words changed: next stickers, and the selected one
+    Object.assign(sticker, changes);
+    try { localStorage.setItem("ydm-sticker", JSON.stringify(sticker)); } catch { /* private window */ }
+    const an = selected >= 0 ? doc.annots[selected] : null;
+    if (an && an.type === "sticker") {
+      if (changes.text !== undefined && stickerTyping) {          // typing the words: one undo step per visit
+        doc.annots = doc.annots.slice();
+        doc.annots[selected] = { ...an, ...changes };
+      } else change(() => { doc.annots = doc.annots.slice(); doc.annots[selected] = { ...an, ...changes }; });
+      if (changes.text !== undefined) stickerTyping = true;
+      showStickerOpts(doc.annots[selected]);
+      paint();
+    } else showStickerOpts(sticker);
   }
   function showTextStyle(t) {                    // the font controls follow the text being edited / selected
     $("font").value = t.font || "Segoe UI";
@@ -969,6 +1223,13 @@
       b.addEventListener("click", () => setTool(key));
       tg.append(b);
     }
+    const ss = $("stickerStyle");
+    for (const [key, name] of STICKERS) ss.add(new Option(name, key));
+    ss.value = sticker.style;
+    ss.addEventListener("change", () => setSticker({ style: ss.value }));
+    $("stickerText").addEventListener("input", (e) => setSticker({ text: e.target.value.slice(0, 40) }));
+    $("stickerText").addEventListener("focus", () => { stickerTyping = false; });
+    $("stickerText").addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === "Escape") e.target.blur(); });
     const cg = $("colors");
     for (const [hex, name] of COLORS) {
       const b = document.createElement("button");
@@ -1123,7 +1384,7 @@
   const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
   // the test harness reads the state through this; nothing else uses it
-  window.__ydmShot = { get state() { return { W, H, S, z, tool, doc, undo: undoStack.length, redo: redoStack.length,
+  window.__ydmShot = { get state() { return { W, H, S, z, offX, offY, tool, doc, undo: undoStack.length, redo: redoStack.length,
                                               mode: rec && rec.mode, layouts, joins, selected, ready: !$("loading").hidden ? false : true }; },
                        compose };
   start();

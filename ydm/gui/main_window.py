@@ -26,6 +26,13 @@ from .models import (COL_ADDED, COL_ETA, COL_NAME, COL_PROGRESS, COL_SIZE, COL_S
                      DownloadsModel, MeterDelegate, NameDelegate)
 from .widgets import Banner, DetailsPane, DownloadTable, SpeedMeter
 
+MAINTENANCE_TICK = 15 * 60      # seconds between looks at the clock below
+UPDATE_EVERY = 4 * 3600         # a new YDM is looked for this often while it runs
+UPDATE_AT_START = 20 * 60       # and at start, unless it looked this recently
+TOOLS_EVERY = 20 * 3600         # yt-dlp / gallery-dl
+SNOOZE = 12 * 3600              # "Later" on an update
+IDLE_COUNTDOWN = 20             # seconds shown before an "install by itself" restart
+
 BROWSER_REPEAT = 10.0       # s: the same link from the browser again this soon is the same download
 SIDEBAR_ICONS = {"All downloads": "all", "Downloading": "speed", "Unfinished": "unfinished",
                  "Finished": "finished", "Queued": "queued"}
@@ -47,6 +54,10 @@ class MainWindow(frame.Frameless, QMainWindow):
         self._jobs: set[str] = set()       # running maintenance jobs
         self._post_dirs: dict[str, str] = {}   # post job -> folder picked for it
         self._update_path = None
+        self._update_version = ""
+        self._update_snooze = 0.0          # "Later": no banner / balloon for the same version until then
+        self._idle_countdown = 0           # seconds left before an "install by itself" restart (0 = none)
+        self._balloon_kind = ""            # what the last tray message was about (clicking it acts on that)
         self._manual_update = False
         self._manual_ytdlp = False
         self.when_done = "nothing"
@@ -84,7 +95,12 @@ class MainWindow(frame.Frameless, QMainWindow):
         self.timer.start()
         self.refresh()
         QTimer.singleShot(2500, self._prewarm)
-        QTimer.singleShot(8000, self._daily_maintenance)
+        QTimer.singleShot(8000, lambda: self._maintenance(starting=True))
+        self._maint_timer = QTimer(self, interval=MAINTENANCE_TICK * 1000)    # updates: every few hours
+        self._maint_timer.timeout.connect(self._maintenance)
+        self._maint_timer.start()
+        self._idle_timer = QTimer(self, interval=1000)                       # "install by itself" countdown
+        self._idle_timer.timeout.connect(self._idle_tick)
 
     # ------------------------------------------------------------------ UI
     def _act(self, text, slot, icon=None, shortcut=None, tip=None) -> QAction:
@@ -181,6 +197,11 @@ class MainWindow(frame.Frameless, QMainWindow):
                                or open_path(self.settings.download_dir)), "folder")
 
         hp = mb.addMenu("&Help")
+        self.a_install_update = icons.put(QAction("Restart to install the new version", self), "update",
+                                          "accent", 16)
+        self.a_install_update.triggered.connect(self.restart_to_update)
+        self.a_install_update.setVisible(False)
+        hp.addAction(self.a_install_update)
         self.a_update = icons.put(hp.addAction("Check for updates…", lambda: self.check_for_updates(manual=True)),
                                   "update")
         hp.addAction("Browser extension…", lambda: self.open_settings(3))
@@ -413,11 +434,13 @@ class MainWindow(frame.Frameless, QMainWindow):
         menu.addAction(self.a_add)
         menu.addAction(self.a_video)
         menu.addAction(self.a_stop_all)
+        menu.addAction(self.a_install_update)
         icons.put(menu.addAction("Check for updates…", lambda: self.check_for_updates(manual=True)), "update")
         menu.addSeparator()
         menu.addAction("Exit", self.quit)
         self._tray_menu = menu
         self.tray.setContextMenu(menu)
+        self.tray.messageClicked.connect(self._balloon_clicked)
         self.tray.activated.connect(lambda reason: self.show_normal()
                                     if reason == QSystemTrayIcon.Trigger else None)
         if QSystemTrayIcon.isSystemTrayAvailable():
@@ -460,7 +483,8 @@ class MainWindow(frame.Frameless, QMainWindow):
         self.status_right.setText(f"{APP_NAME} {APP_VERSION}")
         self.a_queue_start.setEnabled(not self.manager.queue_running)
         self.a_queue_stop.setEnabled(self.manager.queue_running)
-        self.tray.setToolTip(f"{APP_NAME}: {active} downloading" + (f", {human_speed(speed)}" if speed else ""))
+        self.tray.setToolTip(f"{APP_NAME}: {active} downloading" + (f", {human_speed(speed)}" if speed else "")
+                             + (f"\nYDM {self._update_version} is ready to install" if self._update_path else ""))
         missing = sum(1 for i in items if i.missing)
         self.a_clear_missing.setEnabled(missing > 0)
         self.btn_missing.setVisible(missing > 0)
@@ -596,7 +620,7 @@ class MainWindow(frame.Frameless, QMainWindow):
         job = f"post:{url}"
         self._post_dirs[job] = save_dir
         if self._spawn(job, lambda: gallery.take(url, headers)) and self.tray.isVisible():
-            self.tray.showMessage(APP_NAME, "Reading the post…", QSystemTrayIcon.Information, 1500)
+            self._balloon(APP_NAME, "Reading the post…", QSystemTrayIcon.Information, 1500)
 
     def handle_browser_request(self, payload: dict):
         if payload.get("kind") == "gallery" or payload.get("video_format") == gallery.OPTION:
@@ -650,8 +674,8 @@ class MainWindow(frame.Frameless, QMainWindow):
         if self.settings.progress_window:
             self.open_download_window(item_id=item.id)
         elif self.tray.isVisible():
-            self.tray.showMessage(APP_NAME, f"Downloading {item.title or item.filename or 'file'}",
-                                  QSystemTrayIcon.Information, 2500)
+            self._balloon(APP_NAME, f"Downloading {item.title or item.filename or 'file'}",
+                          QSystemTrayIcon.Information, 2500)
 
     def _quick_clash(self, payload: dict) -> dict | None:
         """A file the browser sent without a window: is it already there (same name, or the same link)?"""
@@ -674,7 +698,7 @@ class MainWindow(frame.Frameless, QMainWindow):
                                  [("Show it", lambda: (reveal_in_folder(path), self.banner.hide()), True),
                                   ("Dismiss", self.banner.hide, False)])
         if not self.isVisible() and self.tray.isVisible():
-            self.tray.showMessage(APP_NAME, f"Skipped {name}: you already have it", QSystemTrayIcon.Information, 3000)
+            self._balloon(APP_NAME, f"Skipped {name}: you already have it", QSystemTrayIcon.Information, 3000)
 
     def open_dashboard(self):
         from .dashboard import Dashboard
@@ -719,8 +743,8 @@ class MainWindow(frame.Frameless, QMainWindow):
         if self.settings.progress_window:
             self.open_download_window(item_id=item.id)
         elif self.tray.isVisible():
-            self.tray.showMessage(APP_NAME, f"New link caught: {item.filename} continues",
-                                  QSystemTrayIcon.Information, 2500)
+            self._balloon(APP_NAME, f"New link caught: {item.filename} continues",
+                          QSystemTrayIcon.Information, 2500)
         return True
 
     def renew_address(self, item_id: str):
@@ -981,8 +1005,8 @@ class MainWindow(frame.Frameless, QMainWindow):
         if event == "completed":
             self._finished(item)                 # YDM's own window, never a second Windows notification
         elif event == "error" and self.settings.notify_on_complete and self.tray.isVisible():
-            self.tray.showMessage("Download failed", f"{item.filename or item.url}\n{item.error}",
-                                  QSystemTrayIcon.Warning, 5000)
+            self._balloon("Download failed", f"{item.filename or item.url}\n{item.error}",
+                          QSystemTrayIcon.Warning, 5000)
 
     def _network_changed(self):
         """The network dropped, came back or changed: say so above the list (the downloads handle themselves)."""
@@ -1001,8 +1025,8 @@ class MainWindow(frame.Frameless, QMainWindow):
             self._net_banner = False
             self.banner.hide()
         if self.tray.isVisible() and not self.isVisible() and self.manager.offline:
-            self.tray.showMessage(APP_NAME, "No network: downloads wait until it's back",
-                                  QSystemTrayIcon.Information, 3000)
+            self._balloon(APP_NAME, "No network: downloads wait until it's back",
+                          QSystemTrayIcon.Information, 3000)
 
     def _duplicate(self, item):
         """A finished download is the same file as one already there. Its window asks, if it's open; otherwise
@@ -1086,16 +1110,31 @@ class MainWindow(frame.Frameless, QMainWindow):
         threading.Thread(target=run, daemon=True).start()
         return True
 
-    def _daily_maintenance(self):
+    def _maintenance(self, starting: bool = False):
+        """At start (unless YDM checked minutes ago) and then every UPDATE_EVERY: look for a new YDM.
+        The timer runs for as long as YDM does, so a copy that lives in the tray for weeks still finds it."""
         s = self.settings
-        if not s.auto_update or time.time() - s.last_update_check < 20 * 3600:
-            return
-        s.last_update_check = time.time()
-        s.save()
-        self.check_for_updates(manual=False)
-        if getattr(sys, "frozen", False):
+        now = time.time()
+        changed = False
+        if s.auto_update and now - s.last_update_check >= (UPDATE_AT_START if starting else UPDATE_EVERY):
+            s.last_update_check = now
+            changed = True
+            self.check_for_updates(manual=False)
+        if s.auto_update and getattr(sys, "frozen", False) and now - s.last_tools_check >= TOOLS_EVERY:
+            s.last_tools_check = now
+            changed = True
             self.update_ytdlp(manual=False)
-        QTimer.singleShot(24 * 3600 * 1000, self._daily_maintenance)
+        if changed:
+            s.save()
+
+    def _balloon(self, title: str, text: str, icon=QSystemTrayIcon.Information, ms: int = 3000, kind: str = ""):
+        self._balloon_kind = kind
+        self.tray.showMessage(title, text, icon, ms)
+
+    def _balloon_clicked(self):
+        if self._balloon_kind == "update" and self._update_path:
+            self.show_normal()
+            self._show_update_ready(force=True)
 
     def install_video_tools(self, force: bool = False):
         names = list(tools.TOOLS) if force else tools.missing_for_video()
@@ -1125,7 +1164,10 @@ class MainWindow(frame.Frameless, QMainWindow):
             self.banner.show_message("Checking for a newer yt-dlp…", "refresh", progress=-1)
 
     def check_for_updates(self, manual: bool = False):
-        self._manual_update = manual
+        if manual:
+            self._manual_update = True
+        elif "update" not in self._jobs:        # an automatic check never mutes a manual one in flight
+            self._manual_update = False
         if not updater.enabled():
             if manual:
                 self.banner.show_message("Update checks are off: set UPDATE_REPO in ydm/config.py.", "update",
@@ -1141,12 +1183,14 @@ class MainWindow(frame.Frameless, QMainWindow):
             return rel, None
         if self._spawn("update", work) and manual:
             self.banner.show_message("Checking for updates…", "update", progress=-1)
+        elif manual:                    # already checking in the background: say so instead of nothing
+            self.banner.show_message("Checking for updates…", "update", progress=-1)
 
     def _on_bg_progress(self, job: str, value: float):
         if job.startswith("tools:"):
             self.banner.show_message(f"Installing video tools: {tools.NAMES.get(job.split(':')[1], '')}…", "tools",
                                      progress=value)
-        elif job == "update":
+        elif job == "update" and self._manual_update:     # the automatic check downloads quietly
             self.banner.show_message("Downloading the new version of YDM…", "update", progress=value)
 
     def _on_bg_done(self, job: str, result):
@@ -1156,7 +1200,7 @@ class MainWindow(frame.Frameless, QMainWindow):
             what = result.label().replace("All ", "") if len(items) > 1 else result.label().lower()
             text = f"Saving {what} from {result.uploader or result.title}"
             if self.tray.isVisible():
-                self.tray.showMessage(APP_NAME, text, QSystemTrayIcon.Information, 3000)
+                self._balloon(APP_NAME, text, QSystemTrayIcon.Information, 3000)
             else:
                 self.banner.show_message(text, "finished")
                 QTimer.singleShot(4000, self.banner.hide)
@@ -1178,11 +1222,7 @@ class MainWindow(frame.Frameless, QMainWindow):
                     self.banner.show_message(f"You have the latest version ({APP_VERSION}).", "finished")
                     QTimer.singleShot(4000, self.banner.hide)
             elif path is not None:
-                self._update_path = path
-                self.banner.show_message(f"YDM {rel.version} is ready. Restarting takes a few seconds and your "
-                                         f"downloads carry on.", "update",
-                                         [("Later", self.banner.hide, False),
-                                          ("Restart to update", self.restart_to_update, True)])
+                self._update_ready(rel.version, path)
             elif not rel.url:
                 if self._manual_update:
                     self.banner.show_message(f"YDM {rel.version} is published, but its installer isn't attached to "
@@ -1190,7 +1230,8 @@ class MainWindow(frame.Frameless, QMainWindow):
                                              "update", [("OK", self.banner.hide, False),
                                                         ("Open release page", lambda: webbrowser.open(
                                                             f"https://github.com/{UPDATE_REPO}/releases"), True)])
-            else:
+            elif self._manual_update or time.time() >= self._update_snooze:
+                self._update_snooze = time.time() + SNOOZE
                 self.banner.show_message(f"YDM {rel.version} is available.", "update",
                                          [("Later", self.banner.hide, False),
                                           ("Open release page", lambda: webbrowser.open(
@@ -1208,9 +1249,70 @@ class MainWindow(frame.Frameless, QMainWindow):
         self.banner.show_message(f"{what}: {message}", "update",
                                  [("Dismiss", self.banner.hide, False)])
 
+    def _update_ready(self, version: str, path) -> None:
+        """A new YDM is downloaded: the menus get "Restart to install", then ask or install by itself."""
+        same = self._update_version == version
+        self._update_path = path
+        self._update_version = version
+        self.a_install_update.setText(f"Restart to install YDM {version}")
+        self.a_install_update.setVisible(True)
+        if self.settings.update_install == "idle" and not self._manual_update:
+            if time.time() >= self._update_snooze and not self._idle_timer.isActive():
+                self._idle_timer.start()
+            return
+        if self._manual_update or not same or time.time() >= self._update_snooze:
+            self._show_update_ready()
+
+    def _show_update_ready(self, force: bool = False) -> None:
+        version = self._update_version
+        self.banner.show_message(f"YDM {version} is ready to install. Restarting takes a few seconds and your "
+                                 f"downloads carry on.", "update",
+                                 [("Later", self._update_later, False),
+                                  ("Restart to update", self.restart_to_update, True)])
+        if not force and not self.isVisible() and self.tray.isVisible():
+            self._balloon(APP_NAME, f"YDM {version} is ready to install. Click here to see it.",
+                          QSystemTrayIcon.Information, 8000, kind="update")
+
+    def _update_later(self) -> None:
+        self._update_snooze = time.time() + SNOOZE
+        self._idle_countdown = 0
+        self._idle_timer.stop()
+        self.banner.hide()
+
+    def _busy_for_update(self) -> bool:
+        """Something the restart would interrupt: a running download, a download window, a dialog."""
+        return (any(i.status in Status.ACTIVE for i in self.manager.items())
+                or any(w.isVisible() for w in self._windows) or QApplication.activeModalWidget() is not None)
+
+    def _idle_tick(self) -> None:
+        """Install by itself: wait for a quiet moment, then count down (Not now / Install now)."""
+        if not self._update_path or self.settings.update_install != "idle" or time.time() < self._update_snooze:
+            self._idle_countdown = 0
+            self._idle_timer.stop()
+            return
+        if self._busy_for_update():
+            if self._idle_countdown:                   # a download started during the countdown: wait again
+                self._idle_countdown = 0
+                self.banner.hide()
+            return
+        if not self._idle_countdown:
+            self._idle_countdown = IDLE_COUNTDOWN
+            self.banner.show_message("", "update", [("Not now", self._update_later, False),
+                                                   ("Install now", self.restart_to_update, True)])
+            if not self.isVisible() and self.tray.isVisible():
+                self._balloon(APP_NAME, f"Installing YDM {self._update_version} in {IDLE_COUNTDOWN} seconds. "
+                              f"Click here to choose.", QSystemTrayIcon.Information, 8000, kind="update")
+        self.banner.text.setText(f"Installing YDM {self._update_version} in {self._idle_countdown} s: nothing is "
+                                 f"downloading. YDM restarts by itself.")
+        self._idle_countdown -= 1
+        if self._idle_countdown <= 0:
+            self._idle_timer.stop()
+            self.restart_to_update()
+
     def restart_to_update(self):
         if not self._update_path:
             return
+        self._idle_timer.stop()
         path = self._update_path
         self._quitting = True
         self.timer.stop()
@@ -1231,8 +1333,8 @@ class MainWindow(frame.Frameless, QMainWindow):
             self.hide()
             if not getattr(self, "_tray_hint_shown", False):
                 self._tray_hint_shown = True
-                self.tray.showMessage(APP_NAME, "Still running in the tray. Right-click the icon to exit.",
-                                      QSystemTrayIcon.Information, 3000)
+                self._balloon(APP_NAME, "Still running in the tray. Right-click the icon to exit.",
+                              QSystemTrayIcon.Information, 3000)
             return
         self.quit()
         event.accept()

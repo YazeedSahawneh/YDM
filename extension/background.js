@@ -3,7 +3,7 @@
 // One file for every browser: Chromium runs it as a service worker, Firefox as an event page
 // (manifest "background" lists both); Firefox answers to the chrome.* names too.
 
-if (typeof importScripts === "function") importScripts("shotdb.js");   // Firefox loads it from the manifest
+if (typeof importScripts === "function") importScripts("shotdb.js", "money.js");   // Firefox loads them from the manifest
 
 const DEFAULTS = { enabled: true, videoButton: true, imageButton: true, port: 9614, minSizeKB: 0, skipExt: "",
                    catchPlayable: true, catchPdf: false };
@@ -257,8 +257,75 @@ chrome.runtime.onInstalled.addListener(() => {
       chrome.contextMenus.create({ id: `ydm-shot-${mode}`, parentId: "ydm-shot", title,
         contexts: ["page", "image", "video"] });
     }
+    // money: hidden until the page says an amount is selected (moneyMenu fills in the numbers)
+    for (let i = 0; i < MONEY_SLOTS; i++) {
+      chrome.contextMenus.create({ id: `ydm-money-${i}`, title: "-", contexts: ["selection"], visible: false });
+    }
+    chrome.contextMenus.create({ id: "ydm-money-open", title: "Open the money converter…", contexts: ["selection"],
+      visible: false });
   });
 });
+
+// ---- money: select "100 USD", right-click, and the menu already shows it in your currencies ----------
+const MONEY_SLOTS = 6;
+const MONEY_DEFAULTS = { moneyOn: true, moneyFrom: "USD", moneyFavorites: Money.FAVORITES };
+const moneyStore = { get: async (k) => (await chrome.storage.local.get(k))[k],
+                     set: (k, v) => chrome.storage.local.set({ [k]: v }) };
+let moneyNow = "";                 // what the menu shows now (identical updates are skipped)
+let moneySel = null;               // the last amount a page reported
+
+async function moneyTargets(from) {
+  const s = await chrome.storage.local.get(MONEY_DEFAULTS);
+  return { s, targets: (s.moneyFavorites || []).filter((c) => c !== from).slice(0, MONEY_SLOTS) };
+}
+
+async function moneyMenu(sel) {
+  moneySel = sel;
+  const { s } = await moneyTargets("");
+  const rates = await Money.load(moneyStore);
+  const from = sel ? sel.currency || s.moneyFrom : "";
+  const { targets } = await moneyTargets(from);
+  const rows = sel && s.moneyOn ? targets.map((to) => {
+    const v = Money.convert(sel.amount, from, to, rates.rates);
+    return v === null ? null : `${Money.format(sel.amount, from)}  =  ${Money.format(v, to)}`;
+  }) : [];
+  const key = JSON.stringify(rows);
+  if (key !== moneyNow) {
+    moneyNow = key;
+    const ups = [];
+    for (let i = 0; i < MONEY_SLOTS; i++) {
+      ups.push(chrome.contextMenus.update(`ydm-money-${i}`, rows[i] ? { title: rows[i], visible: true } : { visible: false }));
+    }
+    ups.push(chrome.contextMenus.update("ydm-money-open", { visible: rows.length > 0 }));
+    await Promise.all(ups.map((p) => Promise.resolve(p).catch(() => {})));
+  }
+  if (sel && Money.stale()) {      // old or no rates: fetch, then show the menu again with the new ones
+    Money.rates(moneyStore).then(() => { if (moneySel === sel) { moneyNow = ""; moneyMenu(sel); } }, () => {});
+  }
+}
+
+function openExchange(tab, q = {}) {
+  const hash = new URLSearchParams(Object.entries(q).filter(([, v]) => v !== undefined && v !== "")).toString();
+  chrome.tabs.create({ url: chrome.runtime.getURL(`exchange.html${hash ? `#${hash}` : ""}`),
+                       ...(tab ? { index: tab.index + 1, openerTabId: tab.id } : {}) });
+}
+
+async function moneyClicked(info, tab) {
+  const sel = Money.parse(info.selectionText || "") || moneySel;
+  const { s } = await moneyTargets("");
+  const from = sel ? sel.currency || s.moneyFrom : s.moneyFrom;
+  const { targets } = await moneyTargets(from);
+  const id = String(info.menuItemId);
+  const to = id === "ydm-money-open" ? targets[0] : targets[Number(id.slice(10))];
+  if (!sel || id === "ydm-money-open" || !tab) {
+    openExchange(tab, { amount: sel ? sel.amount : "", from, to });
+    return;
+  }
+  const rates = await Money.load(moneyStore);
+  const shown = await chrome.tabs.sendMessage(tab.id, { type: "money-show", amount: sel.amount, from, to, targets, rates },
+                                              { frameId: info.frameId || 0 }).catch(() => false);
+  if (!shown) openExchange(tab, { amount: sel.amount, from, to });       // a page the extension can't touch
+}
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   let ok;
@@ -268,6 +335,10 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   }
   if (info.menuItemId === "ydm-text") {
     copyWithYdm(tab, info.frameId, info.selectionText);
+    return;
+  }
+  if (String(info.menuItemId).startsWith("ydm-money-")) {
+    moneyClicked(info, tab);
     return;
   }
   if (info.menuItemId === "ydm-link") {
@@ -366,6 +437,20 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   }
   if (msg.type === "ping") {
     getSettings().then((s) => ping(s.port)).then(reply);
+    return true;
+  }
+  if (msg.type === "money-sel") {               // content: what is selected now (an amount, or null)
+    moneyMenu(msg.sel && Number.isFinite(msg.sel.amount) ? { amount: msg.sel.amount, currency: String(msg.sel.currency || "") }
+                                                         : null).then(() => reply(true), () => reply(false));
+    return true;
+  }
+  if (msg.type === "money-open") {              // the page's bubble or the popup: the converter page
+    openExchange(sender.tab, { amount: msg.amount, from: msg.from, to: msg.to });
+    reply(true);
+    return;
+  }
+  if (msg.type === "money-rates") {             // the converter page: the rates (force = Refresh)
+    Money.rates(moneyStore, { force: !!msg.force }).then(reply, () => reply(Money.cached()));
     return true;
   }
   if (msg.type === "text-new") {                // the popup's "Text editor": an empty page

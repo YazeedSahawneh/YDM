@@ -12,7 +12,7 @@ from pathlib import Path
 
 APP_NAME = "YDM"
 APP_TITLE = "YDM — Download Manager"
-APP_VERSION = "1.10.0"
+APP_VERSION = "1.11.0"
 DEFAULT_PORT = 9614
 ACCENT = "#FFB547"          # amber: only on things you can press (buttons, selection)
 SIGNAL = "#3DDBC0"          # meter light: bytes arriving
@@ -84,8 +84,10 @@ class Settings:
     scheduler_start: str = "02:00"
     scheduler_stop: str = "08:00"
     scheduler_days: list[int] = field(default_factory=lambda: [0, 1, 2, 3, 4, 5, 6])  # Mon=0
-    auto_update: bool = True            # check GitHub daily, download in the background
+    auto_update: bool = True            # look for a new YDM at start and every few hours, fetch it in the background
+    update_install: str = "ask"         # a new version is ready: "ask" (one click) | "idle" (installs when nothing downloads)
     last_update_check: float = 0.0
+    last_tools_check: float = 0.0       # yt-dlp / gallery-dl (daily)
     details_visible: bool = True        # bottom pane with the segment map
     progress_window: bool = True        # small IDM-style window per download
     proxy_mode: str = "none"            # none | system | http | socks5

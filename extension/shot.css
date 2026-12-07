@@ -75,6 +75,14 @@ button { font: inherit; color: inherit; }
 #font { height: 32px; max-width: 150px; padding: 0 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--raised);
         color: var(--text); cursor: pointer; }
 #font:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#stickerOpts { gap: 6px; }
+.tools:not(.sticker-mode) .sticker-only, .tools.sticker-mode .paint { display: none; }
+#stickerStyle, #stickerText { height: 32px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--line);
+                               background: var(--raised); color: var(--text); font: inherit; }
+#stickerStyle { max-width: 190px; cursor: pointer; }
+#stickerText { width: 170px; }
+#stickerText::placeholder { color: var(--muted); }
+:is(#stickerStyle, #stickerText):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .mini { width: 32px; height: 32px; border-radius: 6px; border: 1px solid transparent; background: none; cursor: pointer;
         display: grid; place-items: center; font: 15px Georgia, serif; }
 .mini:hover { background: var(--raised); border-color: var(--line); }

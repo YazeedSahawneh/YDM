@@ -34,12 +34,17 @@
 <nav class="tools" aria-label="Editing tools">
   <div class="group" id="toolGroup"></div>
   <span class="sep"></span>
-  <div class="group" id="colors" aria-label="Colour"></div>
-  <label class="swatch custom" title="Any colour"><input type="color" id="customColor" value="#3ddbc0"></label>
-  <span class="sep"></span>
-  <div class="group" id="sizes" aria-label="Size"></div>
-  <span class="sep"></span>
-  <div class="group" aria-label="Text style">
+  <!-- the sticker tool (or a selected sticker) shows its own options in place of colour, size and font -->
+  <div class="group sticker-only" id="stickerOpts" aria-label="Sticker">
+    <select id="stickerStyle" title="Which sticker"></select>
+    <input id="stickerText" type="text" maxlength="40" spellcheck="false" title="The words on it (empty: the usual ones)">
+  </div>
+  <div class="group paint" id="colors" aria-label="Colour"></div>
+  <label class="swatch custom paint" title="Any colour"><input type="color" id="customColor" value="#3ddbc0"></label>
+  <span class="sep paint"></span>
+  <div class="group paint" id="sizes" aria-label="Size"></div>
+  <span class="sep paint"></span>
+  <div class="group paint" aria-label="Text style">
     <select id="font" title="Font for text"></select>
     <button id="bold" class="mini" title="Bold" aria-pressed="true"><b>B</b></button>
     <button id="italic" class="mini" title="Italic" aria-pressed="false"><i>I</i></button>

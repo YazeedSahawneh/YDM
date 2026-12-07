@@ -77,8 +77,20 @@ def check(repo: str = UPDATE_REPO, current: str = APP_VERSION) -> Release | None
 
 def download(release: Release, on_progress: Progress | None = None,
              stop: threading.Event | None = None) -> Path:
-    path = download_to(release.url, tools_dir() / "updates", f"YDM-Setup-{release.version}.exe",
-                       on_progress, stop)
+    """The installer in tools/updates (fetched once: a later check finds the same file ready)."""
+    folder = tools_dir() / "updates"
+    name = f"YDM-Setup-{release.version}.exe"
+    if folder.is_dir():
+        for old in folder.iterdir():             # installers of versions already installed or skipped
+            if old.name != name and old.name.lower().startswith("ydm-setup"):
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+    ready = folder / name
+    if release.size and ready.is_file() and ready.stat().st_size == release.size:
+        return ready
+    path = download_to(release.url, folder, name, on_progress, stop)
     if release.size and path.stat().st_size != release.size:
         path.unlink(missing_ok=True)
         raise RuntimeError("The update download was incomplete")

@@ -62,9 +62,13 @@ async function init() {
   }));
   chrome.commands?.getAll?.().then((cmds) => {
     const key = cmds.find((c) => c.name === "shot-full")?.shortcut;
-    if (key) $("shotHint").textContent = `${key} takes the whole page. Then crop, draw, blur and save as PNG, JPG or PDF.`;
+    if (key) $("shotHint").textContent = `${key} takes the whole page. Then crop, draw, blur or cover with a sticker, and save.`;
   }).catch(() => {});
 
+  $("money").addEventListener("click", async () => {
+    await chrome.tabs.create({ url: chrome.runtime.getURL("exchange.html") });
+    window.close();
+  });
   $("textEditor").addEventListener("click", async () => {
     await chrome.runtime.sendMessage({ type: "text-new" });
     window.close();

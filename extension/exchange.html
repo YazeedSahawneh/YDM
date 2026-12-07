@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Money converter · YDM</title>
+<link rel="icon" href="icons/icon32.png">
+<link rel="stylesheet" href="exchange.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <img src="icons/icon48.png" alt="">
+    <div class="what">
+      <div id="title">Money converter</div>
+      <div id="meta" class="muted">Loading the rates…</div>
+    </div>
+  </div>
+  <div class="actions">
+    <button id="refresh" class="btn" title="Fetch the latest rates now"></button>
+  </div>
+</header>
+
+<main>
+  <section class="calc" aria-label="Convert">
+    <label class="field amount">
+      <span class="legend">Amount</span>
+      <input id="amount" inputmode="decimal" autocomplete="off" spellcheck="false" value="100"
+             placeholder="100, 2.5k, 250*4, 1,200 - 15%" aria-describedby="sum">
+      <span id="sum" class="muted"></span>
+    </label>
+    <div class="pair">
+      <label class="field">
+        <span class="legend">From</span>
+        <select id="from"></select>
+      </label>
+      <button id="swap" class="icon" title="Swap" aria-label="Swap the currencies"></button>
+      <label class="field">
+        <span class="legend">To</span>
+        <select id="to"></select>
+      </label>
+    </div>
+    <div class="result">
+      <div id="fromLine" class="muted"></div>
+      <div id="value" class="value" aria-live="polite"></div>
+      <div id="toName" class="muted"></div>
+      <div class="foot">
+        <div id="rate" class="muted"></div>
+        <button id="copy" class="btn primary" title="Copy the number (Ctrl+C with nothing selected)"></button>
+      </div>
+    </div>
+  </section>
+
+  <section class="mine" aria-label="Your currencies">
+    <div class="mine-head">
+      <span class="legend">Your currencies</span>
+      <select id="add" title="Add a currency to this list and to the right-click menu"></select>
+    </div>
+    <div id="list" class="list"></div>
+    <p class="muted small">These are the lines in the right-click menu when you select an amount on a page
+      (the first six). Click a line to convert into it.</p>
+  </section>
+
+  <section class="prefs" aria-label="Settings">
+    <label class="row">
+      <span>Right-click a selected amount to see it in your currencies</span>
+      <span class="switch"><input type="checkbox" id="moneyOn"><span class="slider"></span></span>
+    </label>
+    <label class="row">
+      <span>A number with no currency means</span>
+      <select id="moneyFrom"></select>
+    </label>
+    <p id="source" class="muted small"></p>
+  </section>
+</main>
+
+<div id="toast" role="status" aria-live="polite"></div>
+
+<script src="money.js"></script>
+<script src="exchange.js"></script>
+</body>
+</html>
