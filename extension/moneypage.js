@@ -24,7 +24,8 @@
   function report() {
     clearTimeout(timer);
     const text = selectedText().trim();
-    const sel = text && text.length <= 80 ? Money.parse(text) : null;
+    let sel = text && text.length <= 80 ? Money.parse(text) : null;
+    if (sel && !sel.currency) sel = null;       // only prices: a plain number shows nothing
     // an empty selection says nothing (another frame may have the selection); other text clears the menu
     const key = sel ? `${sel.amount}|${sel.currency}` : text ? `text:${text.slice(0, 80)}` : "";
     if (!key || key === last) return;

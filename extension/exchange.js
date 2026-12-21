@@ -13,7 +13,7 @@
     refresh: '<path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.5 4.5v4h-4"/>',
     x: '<path d="M6 6l12 12M18 6L6 18"/>',
   };
-  const DEFAULTS = { moneyOn: true, moneyFrom: "USD", moneyFavorites: Money.FAVORITES, moneyLast: null };
+  const DEFAULTS = { moneyOn: true, moneyFavorites: Money.FAVORITES, moneyLast: null };
   let prefs = { ...DEFAULTS };
   let R = Money.cached();                 // { rates, updated, fetched, source }
   let from = "USD", to = "JOD";
@@ -49,7 +49,6 @@
   function fillAll() {
     fillSelect($("from"), from);
     fillSelect($("to"), to);
-    fillSelect($("moneyFrom"), prefs.moneyFrom, false);
     const add = $("add");
     add.innerHTML = `<option value="">Add a currency…</option>` + codes().filter((c) => !prefs.moneyFavorites.includes(c))
       .map((c) => `<option value="${c}">${esc(label(c))}</option>`).join("");
@@ -147,7 +146,7 @@
     if (!Array.isArray(prefs.moneyFavorites)) prefs.moneyFavorites = [...Money.FAVORITES];
     const q = new URLSearchParams(location.hash.slice(1));
     const last = prefs.moneyLast || {};
-    from = q.get("from") || last.from || prefs.moneyFrom || "USD";
+    from = q.get("from") || last.from || "USD";
     to = q.get("to") || last.to || prefs.moneyFavorites.find((c) => c !== from) || "EUR";
     if (to === from) to = prefs.moneyFavorites.find((c) => c !== from) || (from === "USD" ? "EUR" : "USD");
     $("amount").value = q.get("amount") || last.amount || "100";
@@ -179,7 +178,6 @@
       save({ moneyFavorites: [...prefs.moneyFavorites, c] }).then(() => { fillAll(); render(); toast(`${c} added`); });
     });
     $("moneyOn").addEventListener("change", (e) => save({ moneyOn: e.target.checked }));
-    $("moneyFrom").addEventListener("change", (e) => save({ moneyFrom: e.target.value }));
     document.addEventListener("keydown", (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c" && !String(getSelection()) &&
           !(document.activeElement && document.activeElement.selectionStart !== document.activeElement.selectionEnd)) {

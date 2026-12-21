@@ -649,7 +649,8 @@
 
   // background → page
   chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
-    if (window.top !== window) return;
+    // frames answer screenshot messages only (sent to one frame: the one that holds a page shown in a frame)
+    if (window.top !== window && !String(msg.type).startsWith("shot-")) return;
     if (msg.type === "collect-links") {             // "Download all links" from the context menu
       const files = /\.(zip|rar|7z|tar|gz|xz|iso|exe|msi|apk|dmg|pdf|epub|docx?|xlsx?|pptx?|mp4|mkv|webm|avi|mov|mp3|flac|m4a|wav|jpe?g|png|gif)(\?|$)/i;
       const links = [...new Set([...document.querySelectorAll("a[href]")].map((a) => a.href)

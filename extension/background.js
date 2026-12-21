@@ -16,12 +16,19 @@ let lastSeen = 0;                  // when YDM last answered: skip the ping for 
 
 async function ping(port) {
   if (Date.now() - lastSeen < 15000) return true;
-  try {
-    const r = await fetch(`${base(port)}/ping`, { signal: AbortSignal.timeout(800) });
-    const ok = r.ok && (await r.json()).app === "YDM";
-    if (ok) lastSeen = Date.now();
-    return ok;
-  } catch { return false; }
+  // two tries, 2 s each: a YDM busy with fast downloads can be slow to answer, and a missed answer here
+  // means the browser keeps the download without a word
+  for (let i = 0; i < 2; i++) {
+    try {
+      const r = await fetch(`${base(port)}/ping`, { signal: AbortSignal.timeout(2000) });
+      const ok = r.ok && (await r.json()).app === "YDM";
+      if (ok) lastSeen = Date.now();
+      return ok;
+    } catch (e) {
+      if (e && e.name !== "TimeoutError") return false;   // refused: YDM isn't running
+    }
+  }
+  return false;
 }
 
 async function cookiesFor(url) {
@@ -257,18 +264,15 @@ chrome.runtime.onInstalled.addListener(() => {
       chrome.contextMenus.create({ id: `ydm-shot-${mode}`, parentId: "ydm-shot", title,
         contexts: ["page", "image", "video"] });
     }
-    // money: hidden until the page says an amount is selected (moneyMenu fills in the numbers)
-    for (let i = 0; i < MONEY_SLOTS; i++) {
-      chrome.contextMenus.create({ id: `ydm-money-${i}`, title: "-", contexts: ["selection"], visible: false });
-    }
-    chrome.contextMenus.create({ id: "ydm-money-open", title: "Open the money converter…", contexts: ["selection"],
-      visible: false });
+    // money: one hidden line, shown only while a price is selected (moneyMenu fills in the number)
+    chrome.contextMenus.create({ id: "ydm-money-0", title: "-", contexts: ["selection"], visible: false });
   });
 });
 
-// ---- money: select "100 USD", right-click, and the menu already shows it in your currencies ----------
-const MONEY_SLOTS = 6;
-const MONEY_DEFAULTS = { moneyOn: true, moneyFrom: "USD", moneyFavorites: Money.FAVORITES };
+// ---- money: a quiet extra. Select a price ("100 USD", "$25", "JD 50"), right-click, and one line shows it in
+// your first currency; clicking it opens a small card with the others. Plain numbers don't count.
+const MONEY_CARD = 6;              // currencies on the card
+const MONEY_DEFAULTS = { moneyOn: true, moneyFavorites: Money.FAVORITES };
 const moneyStore = { get: async (k) => (await chrome.storage.local.get(k))[k],
                      set: (k, v) => chrome.storage.local.set({ [k]: v }) };
 let moneyNow = "";                 // what the menu shows now (identical updates are skipped)
@@ -276,28 +280,24 @@ let moneySel = null;               // the last amount a page reported
 
 async function moneyTargets(from) {
   const s = await chrome.storage.local.get(MONEY_DEFAULTS);
-  return { s, targets: (s.moneyFavorites || []).filter((c) => c !== from).slice(0, MONEY_SLOTS) };
+  return { s, targets: (s.moneyFavorites || []).filter((c) => c !== from).slice(0, MONEY_CARD) };
 }
 
 async function moneyMenu(sel) {
+  if (sel && !sel.currency) sel = null;          // a plain number isn't a price
   moneySel = sel;
-  const { s } = await moneyTargets("");
   const rates = await Money.load(moneyStore);
-  const from = sel ? sel.currency || s.moneyFrom : "";
-  const { targets } = await moneyTargets(from);
-  const rows = sel && s.moneyOn ? targets.map((to) => {
-    const v = Money.convert(sel.amount, from, to, rates.rates);
-    return v === null ? null : `${Money.format(sel.amount, from)}  =  ${Money.format(v, to)}`;
-  }) : [];
-  const key = JSON.stringify(rows);
-  if (key !== moneyNow) {
-    moneyNow = key;
-    const ups = [];
-    for (let i = 0; i < MONEY_SLOTS; i++) {
-      ups.push(chrome.contextMenus.update(`ydm-money-${i}`, rows[i] ? { title: rows[i], visible: true } : { visible: false }));
-    }
-    ups.push(chrome.contextMenus.update("ydm-money-open", { visible: rows.length > 0 }));
-    await Promise.all(ups.map((p) => Promise.resolve(p).catch(() => {})));
+  const from = sel ? sel.currency : "";
+  const { s, targets } = await moneyTargets(from);
+  let row = "";
+  if (sel && s.moneyOn && targets.length) {
+    const v = Money.convert(sel.amount, from, targets[0], rates.rates);
+    if (v !== null) row = `${Money.format(sel.amount, from)}  ≈  ${Money.format(v, targets[0])}`;
+  }
+  if (row !== moneyNow) {
+    moneyNow = row;
+    await Promise.resolve(chrome.contextMenus.update("ydm-money-0", row ? { title: row, visible: true } : { visible: false }))
+      .catch(() => {});
   }
   if (sel && Money.stale()) {      // old or no rates: fetch, then show the menu again with the new ones
     Money.rates(moneyStore).then(() => { if (moneySel === sel) { moneyNow = ""; moneyMenu(sel); } }, () => {});
@@ -311,13 +311,12 @@ function openExchange(tab, q = {}) {
 }
 
 async function moneyClicked(info, tab) {
-  const sel = Money.parse(info.selectionText || "") || moneySel;
-  const { s } = await moneyTargets("");
-  const from = sel ? sel.currency || s.moneyFrom : s.moneyFrom;
+  let sel = Money.parse(info.selectionText || "");
+  if (!sel || !sel.currency) sel = moneySel;
+  const from = sel ? sel.currency : "USD";
   const { targets } = await moneyTargets(from);
-  const id = String(info.menuItemId);
-  const to = id === "ydm-money-open" ? targets[0] : targets[Number(id.slice(10))];
-  if (!sel || id === "ydm-money-open" || !tab) {
+  const to = targets[0];
+  if (!sel || !tab) {
     openExchange(tab, { amount: sel ? sel.amount : "", from, to });
     return;
   }
@@ -473,7 +472,44 @@ const SHOT_MAX_FRAMES = 60;       // a very long page (endless feeds) stops ther
 const SHOT_GAP = /firefox/i.test(navigator.userAgent) ? 0 : 505;
 let shooting = false, lastCapture = 0;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const toPage = (tabId, msg) => chrome.tabs.sendMessage(tabId, msg, { frameId: 0 });
+const toPage = (tabId, msg, frameId = 0) => chrome.tabs.sendMessage(tabId, msg, { frameId });
+
+// The page itself doesn't scroll, but a frame that fills most of it does (statistics pop-ups, embedded apps:
+// the content is another site's page in an <iframe>). Which frame, and where it sits on the screen?
+// → { frameId, x, y, w, h } (page pixels of the top page) or null.
+async function scrollingFrame(tabId) {
+  let frames, boxes;
+  try {
+    frames = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: () => {
+      const de = document.scrollingElement || document.documentElement;
+      let more = de.scrollHeight - innerHeight, seen = 0;
+      for (const e of document.body ? document.body.querySelectorAll("*") : []) {    // or a panel inside it scrolls
+        if (++seen > 6000) break;
+        if (e.clientHeight < 200 || e.scrollHeight - e.clientHeight <= more) continue;
+        if (/(auto|scroll|overlay)/.test(getComputedStyle(e).overflowY)) more = e.scrollHeight - e.clientHeight;
+      }
+      return { top: window.top === window, child: window.parent === window.top, w: innerWidth, h: innerHeight, more };
+    } });
+    [{ result: boxes }] = await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, func: () =>
+      [...document.querySelectorAll("iframe, frame")].map((f) => {
+        const r = f.getBoundingClientRect();
+        return { x: r.left + f.clientLeft, y: r.top + f.clientTop, w: f.clientWidth, h: f.clientHeight,
+                 visible: getComputedStyle(f).visibility !== "hidden" };
+      }).concat([{ vw: innerWidth, vh: innerHeight }]) });
+  } catch { return null; }
+  const { vw, vh } = boxes.pop();
+  let best = null;
+  for (const { frameId, result: f } of frames) {
+    if (!f || f.top || !f.child || f.more < 40) continue;
+    const box = boxes.find((b) => b.visible && Math.abs(b.w - f.w) <= 2 && Math.abs(b.h - f.h) <= 2);
+    if (!box) continue;
+    const x = Math.max(0, box.x), y = Math.max(0, box.y);
+    const w = Math.min(vw, box.x + box.w) - x, h = Math.min(vh, box.y + box.h) - y;
+    if (w * h < vw * vh * 0.35) continue;               // a small embed: the page is the picture, not the frame
+    if (!best || w * h > best.w * best.h) best = { frameId, x, y, w, h };
+  }
+  return best;
+}
 
 chrome.commands?.onCommand.addListener(async (command, tab) => {
   tab = tab || (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
@@ -544,7 +580,7 @@ async function screenshot(tab, mode) {
   shooting = true;
   const rec = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), created: Date.now(),
                 title: tab.title || "", url: tab.url || "", mode, frames: [], note: "", error: "" };
-  let began = false;
+  let began = false, shotIn = 0;                  // shotIn: the frame that scrolls (0 = the page itself)
   try {
     const ready = await pageReady(tab.id);
     if (!ready && mode !== "visible") {
@@ -561,9 +597,26 @@ async function screenshot(tab, mode) {
     } else if (mode === "visible") {
       rec.frames.push({ y: 0, blob: await grab(tab.windowId) });
     } else {
-      const m = await toPage(tab.id, { type: "shot-begin" });
+      let m = await toPage(tab.id, { type: "shot-begin" });
       began = true;
       Object.assign(rec, { vw: m.vw, dpr: m.dpr, rect: m.rect, inner: m.inner, title: m.title || rec.title });
+      if (m.total <= m.view + 4) {                // nothing to scroll here: maybe a frame holds the page
+        const f = await scrollingFrame(tab.id);
+        if (f) {
+          try { if (!(await toPage(tab.id, { type: "shot-ping" }, f.frameId))) throw new Error("no answer"); }
+          catch { await chrome.scripting.executeScript({ target: { tabId: tab.id, frameIds: [f.frameId] }, files: ["content.js"] }); }
+          const fm = await toPage(tab.id, { type: "shot-begin" }, f.frameId);
+          if (fm && fm.total > fm.view + 4) {
+            shotIn = f.frameId;
+            m = fm;
+            // the frame's own scrolling area, moved to where the frame is on the screen
+            const x = f.x + fm.rect.x, y = f.y + fm.rect.y;
+            rec.rect = { x, y, w: Math.min(fm.rect.w, f.x + f.w - x), h: Math.min(fm.rect.h, f.y + f.h - y) };
+            rec.inner = true;
+            rec.note = "The page shows its content in a frame: the frame was scrolled and captured.";
+          } else if (fm) await toPage(tab.id, { type: "shot-end" }, f.frameId).catch(() => {});
+        }
+      }
       // Each step is a whole number of screen pixels (with 125 % scaling: a multiple of 4 page pixels), so every
       // screen is drawn exactly like the page itself, and 10 px less than a screen: the next screen covers the
       // last row of the one before (at 125 % that row is only half drawn) and the editor can check the join.
@@ -575,7 +628,7 @@ async function screenshot(tab, mode) {
       try {
         for (let i = 0; ; i++) {
           const t0 = Date.now();
-          const r = await toPage(tab.id, { type: "shot-scroll", y, index: i });
+          const r = await toPage(tab.id, { type: "shot-scroll", y, index: i }, shotIn);
           if (!r) throw new Error("The page stopped answering.");
           if (!(await chrome.tabs.get(tab.id)).active) throw new Error("You switched tabs, so the capture stopped.");
           if (r.y <= last) break;                 // it doesn't scroll any further
@@ -602,6 +655,7 @@ async function screenshot(tab, mode) {
   } catch (e) {
     rec.error = friendly(e);
   } finally {
+    if (shotIn) await toPage(tab.id, { type: "shot-end" }, shotIn).catch(() => {});
     if (began) await toPage(tab.id, { type: "shot-end" }).catch(() => {});
     shotBadge(tab.id, "");
     shooting = false;

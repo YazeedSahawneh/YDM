@@ -694,6 +694,10 @@ class DownloadWindow(frame.Frameless, QWidget):
         if self.pages.currentIndex() == 0:
             if self._video() or not item.pending:
                 return
+            if not self.exists_row.isHidden():
+                # "already there: keep both / replace / skip?" is still waiting for an answer: the file waits
+                # too (Start applies the answer); finishing early must not choose "keep both" for the user
+                return
             # it finished before Start was pressed: keep it as the window says now and show the result
             self._start(True, auto=True)
             item = self._item()

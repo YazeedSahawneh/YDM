@@ -65,10 +65,6 @@ async function init() {
     if (key) $("shotHint").textContent = `${key} takes the whole page. Then crop, draw, blur or cover with a sticker, and save.`;
   }).catch(() => {});
 
-  $("money").addEventListener("click", async () => {
-    await chrome.tabs.create({ url: chrome.runtime.getURL("exchange.html") });
-    window.close();
-  });
   $("textEditor").addEventListener("click", async () => {
     await chrome.runtime.sendMessage({ type: "text-new" });
     window.close();

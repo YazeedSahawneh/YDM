@@ -366,17 +366,30 @@
     return lum > 0.6 ? "rgba(0, 0, 0, .6)" : "rgba(255, 255, 255, .75)";
   }
 
-  function pixelated(an) {                       // blur = big pixels, from the picture underneath
-    let c = blurCache.get(an);
-    if (c) return c;
+  // blur = big pixels of what is underneath: the picture and every edit drawn before the blur (a circle under
+  // a blur is blurred with the picture). Cached per blur, until one of the edits under it changes.
+  function pixelated(an) {
     const r = norm(an);
+    const i = doc.annots.indexOf(an);
+    const deps = (i < 0 ? doc.annots : doc.annots.slice(0, i)).filter((d) => meets(bbox(d), r));
+    const hit = blurCache.get(an);
+    if (hit && hit.deps.length === deps.length && hit.deps.every((d, k) => d === deps[k])) return hit.c;
     const block = Math.max(8, Math.round(Math.max(r.w, r.h) / 28));
-    c = canvas(Math.ceil(r.w / block), Math.ceil(r.h / block));
+    let src = base, sx = r.x, sy = r.y;
+    if (deps.length) {                            // the area as it looks with the edits under the blur
+      src = canvas(r.w, r.h);
+      const g = src.getContext("2d");
+      g.drawImage(base, r.x, r.y, r.w, r.h, 0, 0, src.width, src.height);
+      g.translate(-r.x, -r.y);
+      for (const d of deps) drawShape(g, d);
+      sx = 0; sy = 0;
+    }
+    const c = canvas(Math.ceil(r.w / block), Math.ceil(r.h / block));
     const x = c.getContext("2d");
     x.imageSmoothingEnabled = true;
     x.imageSmoothingQuality = "high";
-    x.drawImage(base, r.x, r.y, r.w, r.h, 0, 0, c.width, c.height);
-    blurCache.set(an, c);
+    x.drawImage(src, sx, sy, r.w, r.h, 0, 0, c.width, c.height);
+    blurCache.set(an, { c, deps });
     return c;
   }
 

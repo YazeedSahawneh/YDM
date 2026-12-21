@@ -327,6 +327,11 @@ hw = w.open_download_window(url=base + "/here.bin"); pump(1.2)
 assert hw.exists_row.isVisible() and "here.bin is already in" in hw.exists_row.text.text(), hw.exists_row.text.text()
 assert list(hw.exists_row.buttons) == ["keep", "replace", "skip"] and hw.exists_row.choice == "keep"
 hw.grab().save(f"{out}/already-there.png")
+hi = m.get(hw.item_id)
+end = time.time() + 30
+while hi.status != Status.COMPLETED and time.time() < end: pump(0.2)
+pump(0.6)                                   # finished before an answer: it waits for one (no "keep both" by itself)
+assert hi.pending and hw.pages.currentIndex() == 0 and hw.exists_row.isVisible(), (hi.pending, hw.pages.currentIndex())
 hw.exists_row.buttons["replace"].click(); hw._start(True); pump(0.3)
 hi = m.get(hw.item_id)
 end = time.time() + 30
